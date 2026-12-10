@@ -146,6 +146,10 @@ impl Tr<'_> {
                             let (x, y) = (self.off_id(*oa), self.off_id(*ob));
                             TV::Id(self.b.i_equal(self.t_bool, None, x, y).unwrap())
                         }
+                        (TV::Ptr(Base::Fun, o), TV::Ptr(Base::Nula, _)) | (TV::Ptr(Base::Nula, _), TV::Ptr(Base::Fun, o)) => {
+                            let (x, cero) = (self.off_id(*o), self.cu(0));
+                            TV::Id(self.b.i_equal(self.t_bool, None, x, cero).unwrap())
+                        }
                         (TV::Tex(_) | TV::Ptr(..), TV::Ptr(Base::Nula, _)) | (TV::Ptr(Base::Nula, _), TV::Tex(_) | TV::Ptr(..)) => TV::C(V::Int(1, 0)),
                         _ => TV::C(V::Int(1, 0)),
                     };
@@ -581,6 +585,34 @@ impl Tr<'_> {
         let real = !matches!(self.m.types[ty], Type::Void | Type::Struct { .. }) && es_real(self.m, ty);
         let n = if matches!(self.m.types[ty], Type::Void | Type::Struct { .. }) { 1 } else { comps(self.m, ty) };
         let a: Vec<ValueId> = args.to_vec();
+        // tablas de funciones visibles: un buffer con el número de funciones (u32, y 4 bytes de relleno) y, desde el
+        // byte 8, el número de cada función (`Module::visibles`) en 8 bytes; lo escribe tahoe-metal
+        if base.ends_with("_visible_function_table") {
+            let tabla = self.tv(a[0])?;
+            let nula = matches!(tabla, TV::Ptr(Base::Nula, _) | TV::C(V::Undef));
+            if base == "is_null_visible_function_table" {
+                return Ok(Some(TV::Id(self.cbool(nula))));
+            }
+            let TV::Ptr(b, o) = tabla else { return Err(format!("tabla de funciones desconocida: {tabla:?}")) };
+            if nula {
+                return Ok(Some(if base.starts_with("get_size") { TV::C(V::Int(32, 0)) } else { TV::Ptr(Base::Nula, Off::C(0)) }));
+            }
+            let o = match base {
+                "get_size_visible_function_table" => o,
+                "get_function_pointer_visible_function_table" => {
+                    let i = self.id(a[1])?;
+                    let tres = self.cu(3);
+                    let i8 = self.b.shift_left_logical(self.t_u32, None, i, tres).unwrap();
+                    let o8 = self.off_mas(o, 8);
+                    let o8 = self.off_id(o8);
+                    Off::Id(self.b.i_add(self.t_u32, None, o8, i8).unwrap())
+                }
+                otro => return Err(format!("air.{otro}")),
+            };
+            let (p, _) = self.palabra(b, o)?;
+            let w = self.b.load(self.t_u32, None, p, None, []).unwrap();
+            return Ok(Some(if base.starts_with("get_size") { TV::Id(w) } else { TV::Ptr(Base::Fun, Off::Id(w)) }));
+        }
         // funciones de GLSL.std.450 con los mismos argumentos
         let glsl = |b: &str| -> Option<u32> {
             Some(match b {

@@ -692,6 +692,27 @@ fn gep(m: &Module, src: TypeId, base: &V, idx: &[V]) -> Option<V> {
 }
 
 /// Ejecuta una función del módulo con esos argumentos. `externas` resuelve las llamadas a funciones sin cuerpo.
+/// Funciones de las tablas de funciones visibles (ver `spirv`: número de funciones y, desde el byte 8, el número de
+/// cada una en 8 bytes).
+fn tabla_funciones(m: &Module, mem: &mut Memoria, nombre: &str, av: &[V]) -> Res<V> {
+    let nula = matches!(av.first(), Some(V::Ptr(Mem::Null, _)) | Some(V::Undef) | None);
+    if nombre == "air.is_null_visible_function_table" {
+        return Ok(V::Int(1, nula as u64));
+    }
+    let Some(V::Ptr(r, o)) = av.first() else { return Ok(if nombre.contains("get_size") { V::Int(32, 0) } else { V::Ptr(Mem::Null, 0) }) };
+    let t32 = m.types.iter().position(|t| *t == Type::Int(32)).ok_or("sin tipo i32")?;
+    let leer = |mem: &mut Memoria, d: i64| mem.cargar(m, &V::Ptr(*r, o + d), t32).map(|v| v.int().unwrap_or(0));
+    if nombre.contains("get_size") {
+        return Ok(V::Int(32, leer(mem, 0)?));
+    }
+    let i = av.get(1).and_then(V::int).ok_or("índice de la tabla de funciones")? as i64;
+    let id = leer(mem, 8 + 8 * i)? as usize;
+    Ok(match id.checked_sub(1).and_then(|k| m.visibles.get(k)).filter(|&&g| g < m.functions.len()) {
+        Some(&g) => V::Ptr(Mem::Function(g), 0),
+        None => V::Ptr(Mem::Null, 0),
+    })
+}
+
 pub fn ejecutar(m: &Module, fi: usize, args: &[V], mem: &mut Memoria, externas: &mut Externas, pasos: &mut u64) -> Res<Option<V>> {
     let f = &m.functions[fi];
     if f.is_proto {
@@ -832,6 +853,8 @@ pub fn correr(m: &Module, f: &Function, h: &mut Hilo, mem: &mut Memoria, externa
                                 atomica_cpu(m, mem, &gf.name, &av, ins.ty)?
                             } else if gf.name == "air.wg.barrier" || gf.name == "air.simdgroup.barrier" {
                                 return Ok(Parada::Barrera);
+                            } else if gf.name.starts_with("air.") && gf.name.ends_with("_visible_function_table") {
+                                Some(tabla_funciones(m, mem, &gf.name, &av)?)
                             } else if gf.name.starts_with("air.simd_") || gf.name.starts_with("air.quad_") {
                                 h.pendiente = ins.val;
                                 return Ok(Parada::Colectiva(gf.name.clone(), av));

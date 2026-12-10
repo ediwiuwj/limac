@@ -3,7 +3,7 @@
 //! locales a la vista (un puntero de Metal se traduce como «buffer + desplazamiento» y no puede pasar de una función
 //! de SPIR-V a otra).
 
-use super::ir::{BasicBlock, Function, Inst, Instr, Module, Value, ValueId, ValueKind};
+use super::ir::{BasicBlock, Const, Function, Inst, Instr, Module, Type, TypeId, Value, ValueId, ValueKind};
 
 pub type Res<T> = Result<T, String>;
 
@@ -15,13 +15,80 @@ pub fn inline_todo(m: &Module, fi: usize) -> Res<Function> {
         let pos = f.blocks.iter().enumerate().find_map(|(b, blk)| {
             blk.insts.iter().position(|i| es_llamada_interna(m, &f, i)).map(|k| (b, k))
         });
-        let Some((b, k)) = pos else { return Ok(f) };
+        let Some((b, k)) = pos else {
+            // llamadas indirectas (tablas de funciones visibles): a llamadas directas y se sigue
+            if desvirtualizar(m, &mut f)? {
+                continue;
+            }
+            return Ok(f);
+        };
         vueltas += 1;
         if vueltas > 1000 {
             return Err("demasiadas llamadas internas (¿recursión?)".into());
         }
         insertar(m, &mut f, b, k)?;
     }
+}
+
+/// Cambia la primera llamada indirecta (`call %fp(...)`, de una tabla de funciones visibles) por una llamada a cada
+/// función de `Module::visibles` con su tipo y un `select` del resultado según cuál sea `%fp` (comparado con la
+/// dirección de cada una; si no es ninguna, `undef`). Solo vale para funciones sin efectos: se llaman todas.
+/// Devuelve si cambió algo.
+fn desvirtualizar(m: &Module, f: &mut Function) -> Res<bool> {
+    let pos = f.blocks.iter().enumerate().find_map(|(b, blk)| {
+        blk.insts.iter().position(|i| matches!(&i.inst, Inst::Call { callee, .. } if matches!(f.values.get(*callee).map(|v| &v.kind), Some(ValueKind::Inst(..) | ValueKind::Arg(_))))).map(|k| (b, k))
+    });
+    let Some((b, k)) = pos else { return Ok(false) };
+    let llamada = f.blocks[b].insts[k].clone();
+    let Inst::Call { fnty, callee, args } = llamada.inst else { unreachable!() };
+    let cand: Vec<usize> = m.visibles.iter().copied().filter(|&c| m.functions.get(c).is_some_and(|x| x.ty == fnty)).collect();
+    if cand.is_empty() {
+        return Err("llamada indirecta sin funciones visibles de su tipo (linkedFunctions del pipeline)".into());
+    }
+    let Some(val) = llamada.val else { return Err("llamada indirecta sin resultado (una función con efectos)".into()) };
+    for &c in &cand {
+        let cf = &m.functions[c];
+        let efectos = cf.blocks.iter().flat_map(|bb| &bb.insts).any(|i| match &i.inst {
+            Inst::Store { .. } | Inst::AtomicRmw { .. } | Inst::CmpXchg { .. } => true,
+            Inst::Call { callee, .. } => match cf.values.get(*callee).map(|v| &v.kind) {
+                Some(ValueKind::Function(g)) => {
+                    let n = &m.functions[*g].name;
+                    n.starts_with("air.write") || n.starts_with("air.atomic") || n.starts_with("llvm.mem") || n.contains("barrier")
+                }
+                _ => true,
+            },
+            _ => false,
+        });
+        if efectos {
+            return Err(format!("llamada indirecta a {}, que escribe en memoria o llama a otras: sin soporte", cf.name));
+        }
+    }
+    let t_bool = m.types.iter().position(|t| *t == Type::Int(1)).ok_or("sin tipo i1 para la llamada indirecta")?;
+    let ret = llamada.ty;
+    let nuevo = |f: &mut Function, ty: TypeId, kind: ValueKind| -> ValueId {
+        f.values.push(Value { ty, kind });
+        f.values.len() - 1
+    };
+    let undef = nuevo(f, ret, ValueKind::Const(Const::Undef));
+    let mut ins = Vec::new();
+    let mut acum = undef;
+    for (j, &c) in cand.iter().enumerate() {
+        let fv = m.values.iter().position(|v| matches!(v.kind, ValueKind::Function(x) if x == c)).ok_or("función visible sin valor")?;
+        let r = nuevo(f, ret, ValueKind::Const(Const::Undef));
+        ins.push(Instr { inst: Inst::Call { fnty, callee: fv, args: args.clone() }, ty: ret, val: Some(r) });
+        let es = nuevo(f, t_bool, ValueKind::Const(Const::Undef));
+        ins.push(Instr { inst: Inst::Cmp { pred: 32, a: callee, b: fv }, ty: t_bool, val: Some(es) });
+        let s = if j + 1 == cand.len() { val } else { nuevo(f, ret, ValueKind::Const(Const::Undef)) };
+        ins.push(Instr { inst: Inst::Select { c: es, t: r, f: acum }, ty: ret, val: Some(s) });
+        acum = s;
+    }
+    f.blocks[b].insts.splice(k..=k, ins);
+    for (p, i) in f.blocks[b].insts.iter().enumerate() {
+        if let Some(v) = i.val {
+            f.values[v].kind = ValueKind::Inst(b, p);
+        }
+    }
+    Ok(true)
 }
 
 fn es_llamada_interna(m: &Module, f: &Function, i: &Instr) -> bool {

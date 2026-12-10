@@ -254,6 +254,9 @@ pub struct Module {
     pub md: Vec<Md>,
     pub named_md: HashMap<String, Vec<usize>>,
     pub triple: String,
+    /// Funciones de las tablas de funciones visibles (`visible_function_table`), por número de función: el número que
+    /// guarda la tabla es la posición aquí + 1 (0 es nulo). Son las `linkedFunctions` del pipeline, en su orden.
+    pub visibles: Vec<usize>,
 }
 
 // ---------------------------------------------------------------- lectura
@@ -889,7 +892,7 @@ pub fn leer(datos: &[u8]) -> Res<Module> {
     }
     let m = elems.iter().find_map(|e| if let Elem::Blk(b) = e { (b.id == MODULE).then_some(b) } else { None }).ok_or("no hay bloque de módulo")?;
     l.modulo(m)?;
-    Ok(Module { types: l.types, functions: l.functions, globals: l.globals, values: l.values, md: l.md, named_md: l.named_md, triple: l.triple })
+    Ok(Module { types: l.types, functions: l.functions, globals: l.globals, values: l.values, md: l.md, named_md: l.named_md, triple: l.triple, visibles: Vec::new() })
 }
 
 impl Module {

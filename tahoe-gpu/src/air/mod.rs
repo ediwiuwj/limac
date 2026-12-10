@@ -17,7 +17,9 @@ use ir::{Const, Md, Module, Type, ValueKind};
 /// su nombre y el pipeline da una sola, se usa esa (las funciones «stitchable» suelen tener otro nombre).
 pub fn enlazar_externas(m: &mut Module, enlazadas: &[(String, Module)]) -> Result<(), String> {
     let externas = m.externas();
-    if externas.is_empty() {
+    // con tablas de funciones visibles, el shader llama a las enlazadas sin nombrarlas
+    let tablas = m.functions.iter().any(|f| f.name.starts_with("air.get_function_pointer_visible_function_table"));
+    if externas.is_empty() && !tablas {
         return Ok(());
     }
     let mut alias = std::collections::HashMap::new();
@@ -32,6 +34,8 @@ pub fn enlazar_externas(m: &mut Module, enlazadas: &[(String, Module)]) -> Resul
     for (_, otro) in enlazadas {
         faltan = m.enlazar(otro, &alias);
     }
+    // el número de cada una es su posición en la lista (usize::MAX si no está)
+    m.visibles = enlazadas.iter().map(|(n, _)| m.functions.iter().position(|f| !f.is_proto && f.name == *n).unwrap_or(usize::MAX)).collect();
     if faltan.is_empty() {
         Ok(())
     } else {

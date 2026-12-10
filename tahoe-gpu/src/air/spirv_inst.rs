@@ -100,7 +100,7 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
         let mut r: Vec<u32> = e
             .argumentos
             .iter()
-            .filter(|d| matches!(d.clase.as_str(), "air.buffer" | "air.indirect_buffer") && d.int_tras("air.address_space") != Some(3))
+            .filter(|d| matches!(d.clase.as_str(), "air.buffer" | "air.indirect_buffer" | "air.visible_function_table") && d.int_tras("air.address_space") != Some(3))
             .map(|d| d.int_tras("air.location_index").unwrap_or(0) as u32)
             .collect();
         r.sort();
@@ -389,7 +389,8 @@ impl Tr<'_> {
                 }
             }
             let tv = match d.clase.as_str() {
-                "air.buffer" | "air.indirect_buffer" => {
+                // una tabla de funciones visibles es un buffer (ver `llamada`)
+                "air.buffer" | "air.indirect_buffer" | "air.visible_function_table" => {
                     let i = d.int_tras("air.location_index").unwrap_or(0) as u32;
                     if d.int_tras("air.address_space") == Some(3) {
                         TV::Ptr(Base::WgArg(i), Off::C(0))

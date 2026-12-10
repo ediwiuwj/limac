@@ -158,6 +158,8 @@ enum Base {
     Glob(usize),
     Wg(usize),
     Nula,
+    /// Puntero a una función visible: el desplazamiento es su número (`Module::visibles`, 0 si es nula).
+    Fun,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -390,6 +392,7 @@ impl<'a> Tr<'a> {
             return Ok(match c {
                 V::Ptr(Mem::Global(g), off) => TV::Ptr(self.base_global(*g), Off::C(*off)),
                 V::Ptr(Mem::Null, _) => TV::Ptr(Base::Nula, Off::C(0)),
+                V::Ptr(Mem::Function(g), _) => TV::Ptr(Base::Fun, Off::C(self.m.visibles.iter().position(|x| x == g).map_or(0, |p| p as i64 + 1))),
                 other => TV::C(other.clone()),
             });
         }
@@ -561,6 +564,7 @@ impl<'a> Tr<'a> {
                 Ok((v, sc))
             }
             Base::Nula => Err("acceso a un puntero nulo".into()),
+            Base::Fun => Err("acceso a la memoria de una función".into()),
         }
     }
 

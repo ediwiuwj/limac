@@ -39,7 +39,7 @@ pub fn probar(a: Vec<String>) -> Res<()> {
     let ancho: u32 = a.get(2).and_then(|x| x.parse().ok()).unwrap_or(64);
     let alto: u32 = a.get(3).and_then(|x| x.parse().ok()).unwrap_or(64);
     let d = std::fs::read(&ruta).map_err(|e| format!("{ruta}: {e}"))?;
-    let m = if d.starts_with(&[0xde, 0xc0, 0x17, 0x0b]) || d.starts_with(b"BC") {
+    let mut m = if d.starts_with(&[0xde, 0xc0, 0x17, 0x0b]) || d.starts_with(b"BC") {
         // bitcode suelto (p. ej. un .ll de prueba pasado por llvm-as)
         air::ir::leer(&d)?
     } else {
@@ -47,7 +47,11 @@ pub fn probar(a: Vec<String>) -> Res<()> {
         let f = b.funciones.iter().find(|f| f.nombre == nombre).ok_or("no está esa función")?;
         air::ir::leer(b.bitcode(f)?)?
     };
+    // TAHOE_GPU_VISIBLES=f,g: las funciones (del mismo módulo) de las tablas de funciones visibles, números 1, 2...;
+    // cada tabla de la prueba tiene esas funciones en ese orden
+    m.visibles = std::env::var("TAHOE_GPU_VISIBLES").unwrap_or_default().split(',').filter(|x| !x.is_empty()).filter_map(|n| m.functions.iter().position(|f| !f.is_proto && f.name == n)).collect();
     let e: Entrada = air::entradas(&m).into_iter().next().ok_or("sin punto de entrada")?;
+    let tablas: Vec<u32> = e.argumentos.iter().filter(|d| d.clase == "air.visible_function_table").filter_map(|d| d.int_tras("air.location_index").map(|i| i as u32)).collect();
     // TAHOE_GPU_DESPLAZAR=n (múltiplo de 4): cada buffer se enlaza n bytes dentro de su memoria, sin alinear, con la
     // variante que suma el resto desde push constants (como setBuffer:offset: con un desplazamiento cualquiera)
     let desplazar: u64 = std::env::var("TAHOE_GPU_DESPLAZAR").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
@@ -81,6 +85,14 @@ pub fn probar(a: Vec<String>) -> Res<()> {
                 let buf = motor.buffer(BUF + desp)?;
                 for (k, w) in buf.bytes().chunks_mut(4).enumerate() {
                     w.copy_from_slice(&((k % 97) as f32 * 0.25).to_le_bytes());
+                }
+                if tablas.contains(indice) {
+                    let n = m.visibles.len() as u64;
+                    let b = &mut buf.bytes()[desp..];
+                    b[..8].copy_from_slice(&n.to_le_bytes());
+                    for k in 0..n as usize {
+                        b[8 + 8 * k..16 + 8 * k].copy_from_slice(&(k as u64 + 1).to_le_bytes());
+                    }
                 }
                 buffers.insert(*indice, buf);
             }
@@ -239,7 +251,9 @@ pub fn probar(a: Vec<String>) -> Res<()> {
                 let mut mal = 0;
                 for k in (0..BUF).step_by(4) {
                     let (g, r) = (f32::from_le_bytes(gpu[k..k + 4].try_into().unwrap()), f32::from_le_bytes(cpu[k..k + 4].try_into().unwrap()));
-                    if g.to_bits() != r.to_bits() && (g - r).abs() > 1e-3 * r.abs().max(1.0) {
+                    // tolerancia solo entre reales normales: un entero guardado se ve como un real subnormal
+                    let cerca = g.is_normal() && r.is_normal() && (g - r).abs() <= 1e-3 * r.abs().max(1.0);
+                    if g.to_bits() != r.to_bits() && !cerca {
                         mal += 1;
                     }
                 }
@@ -321,7 +335,7 @@ fn cpu_kernel(
                             Some("air.quadgroups_per_threadgroup") => vec3(m, t_arg, [(grupo[0] * grupo[1]).div_ceil(4), 0, 0]),
                             Some("air.quadgroup_index_in_threadgroup") => vec3(m, t_arg, [(ly * grupo[0] + lx) / 4, 0, 0]),
                             Some("air.buffer") if wg_args.contains_key(&k) => V::Ptr(Mem::Externa(wg_args[&k]), 0),
-                            Some("air.buffer" | "air.indirect_buffer") => {
+                            Some("air.buffer" | "air.indirect_buffer" | "air.visible_function_table") => {
                                 let i = desc.unwrap().int_tras("air.location_index").unwrap_or(0) as u32;
                                 match orden_buf.iter().position(|&b| b == i) {
                                     Some(pos) => V::Ptr(Mem::Externa(pos as u32), 0),
