@@ -14,6 +14,9 @@ pub struct Motor {
     pub(crate) pool: vk::CommandPool,
     /// Samplers constantes de los shaders (constexpr), uno por estado de Metal.
     constantes: std::sync::Mutex<HashMap<[u64; 2], vk::Sampler>>,
+    /// Texturas 1x1 a cero para las que un shader usa y nadie enlazó (Metal lo permite si el shader no llega a
+    /// leerlas): una por forma y por si se escribe (ver `textura_vacia`).
+    vacias: [std::sync::OnceLock<Textura>; 14],
 }
 
 /// Buffer de Metal: memoria compartida (memfd) que ven a la vez la CPU, macOS y la GPU.
@@ -106,7 +109,7 @@ impl Motor {
         let ci = vk::CommandPoolCreateInfo::default().queue_family_index(gpu.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         // SAFETY: dispositivo válido.
         let pool = unsafe { gpu.device.create_command_pool(&ci, None) }.map_err(err("vkCreateCommandPool"))?;
-        Ok(Motor { gpu, pool, constantes: Default::default() })
+        Ok(Motor { gpu, pool, constantes: Default::default(), vacias: Default::default() })
     }
 
     /// Graba y ejecuta órdenes, esperando a que acaben.
@@ -239,6 +242,25 @@ impl Motor {
         };
         // SAFETY: proyección propia de len bytes que el Buffer no libera (vive lo que el proceso; es para pruebas).
         unsafe { self.buffer_en(ptr, len) }
+    }
+
+    /// Textura 1x1 a cero de esa forma para un recurso que el shader usa y el encoder no puso (Metal admite nil si el
+    /// shader no lo lee): se crea la primera vez y se reutiliza.
+    pub fn textura_vacia(&self, forma: Forma, escritura: bool) -> Res<&Textura> {
+        let k = forma as usize * 2 + escritura as usize;
+        if let Some(t) = self.vacias[k].get() {
+            return Ok(t);
+        }
+        let t = self.textura_forma(forma, 1, 1, 1, 1, vk::Format::R8G8B8A8_UNORM)?;
+        let sr = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(vk::REMAINING_ARRAY_LAYERS);
+        self.una_vez(|d, cb| {
+            // SAFETY: imagen de este dispositivo en GENERAL.
+            unsafe { d.cmd_clear_color_image(cb, t.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0; 4] }, &[sr]) }
+        })?;
+        if let Err(t) = self.vacias[k].set(t) {
+            t.destruir(self);
+        }
+        Ok(self.vacias[k].get().unwrap())
     }
 
     pub fn textura(&self, ancho: u32, alto: u32, formato: vk::Format) -> Res<Textura> {
@@ -502,6 +524,11 @@ impl Drop for Motor {
         // SAFETY: se espera a que la GPU termine antes de destruir.
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
+            for v in self.vacias.iter_mut() {
+                if let Some(t) = v.take() {
+                    t.destruir(self);
+                }
+            }
             for (_, s) in self.constantes.get_mut().unwrap().drain() {
                 self.gpu.device.destroy_sampler(s, None);
             }

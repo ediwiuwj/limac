@@ -148,6 +148,35 @@ extern "C-unwind" fn si(_this: Id, _cmd: Sel) -> Bool {
 extern "C-unwind" fn no(_this: Id, _cmd: Sel) -> Bool {
     0
 }
+extern "C-unwind" fn pipeline_funcion_opciones(_this: Id, _cmd: Sel, f: Id, _opciones: u64, reflexion: *mut Id, error: *mut Id) -> Id {
+    if !reflexion.is_null() {
+        // SAFETY: parámetro de salida.
+        unsafe { *reflexion = std::ptr::null_mut() };
+    }
+    clases::nuevo_pipeline(f, error)
+}
+/// MTLComputePipelineDescriptor: su computeFunction (las linkedFunctions de cómputo aún no se mandan).
+fn funcion_de_desc(desc: Id) -> Id {
+    // SAFETY: desc es un MTLComputePipelineDescriptor (propiedad computeFunction).
+    if desc.is_null() { std::ptr::null_mut() } else { unsafe { objc::m0(desc, "computeFunction") } }
+}
+extern "C-unwind" fn pipeline_desc(_this: Id, _cmd: Sel, desc: Id, error: *mut Id) -> Id {
+    clases::nuevo_pipeline(funcion_de_desc(desc), error)
+}
+extern "C-unwind" fn pipeline_desc_opciones(_this: Id, _cmd: Sel, desc: Id, _opciones: u64, reflexion: *mut Id, error: *mut Id) -> Id {
+    if !reflexion.is_null() {
+        // SAFETY: parámetro de salida.
+        unsafe { *reflexion = std::ptr::null_mut() };
+    }
+    clases::nuevo_pipeline(funcion_de_desc(desc), error)
+}
+/// sharedMemorySize / dedicatedMemorySize (privados): memoria unificada (hasUnifiedMemory), toda compartida.
+extern "C-unwind" fn memoria_compartida(_this: Id, _cmd: Sel) -> u64 {
+    1 << 30
+}
+extern "C-unwind" fn memoria_dedicada(_this: Id, _cmd: Sel) -> u64 {
+    0
+}
 extern "C-unwind" fn trabajo_recomendado(_this: Id, _cmd: Sel) -> u64 {
     1 << 30
 }
@@ -285,6 +314,11 @@ extern "C" fn registrar() {
             ("newLibraryWithFile:error:", biblioteca_archivo as *const c_void, "@@:@^@"),
             ("newLibraryWithURL:error:", biblioteca_url as *const c_void, "@@:@^@"),
             ("newComputePipelineStateWithFunction:error:", pipeline_funcion as *const c_void, "@@:@^@"),
+            ("newComputePipelineStateWithFunction:options:reflection:error:", pipeline_funcion_opciones as *const c_void, "@@:@Q^@^@"),
+            ("newComputePipelineStateWithDescriptor:error:", pipeline_desc as *const c_void, "@@:@^@"),
+            ("newComputePipelineStateWithDescriptor:options:reflection:error:", pipeline_desc_opciones as *const c_void, "@@:@Q^@^@"),
+            ("sharedMemorySize", memoria_compartida as *const c_void, "Q@:"),
+            ("dedicatedMemorySize", memoria_dedicada as *const c_void, "Q@:"),
             ("maxThreadsPerThreadgroup", max_hilos as *const c_void, "{MTLSize=QQQ}@:"),
             ("maxThreadgroupMemoryLength", memoria_grupo as *const c_void, "Q@:"),
             ("recommendedMaxWorkingSetSize", trabajo_recomendado as *const c_void, "Q@:"),

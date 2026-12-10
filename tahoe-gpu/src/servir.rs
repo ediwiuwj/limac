@@ -764,7 +764,7 @@ impl Cliente {
     /// Enlaces de un shader traducido con lo que haya puesto el encoder. Con `desplazar` (la variante con
     /// desplazamientos) los buffers sin alinear se enlazan en el desplazamiento alineado hacia abajo y el
     /// resto lo suma el shader desde sus push constants (ver `deltas`).
-    fn recursos<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], m: &Motor, desplazar: bool) -> Res<HashMap<u32, Enlazado<'a>>> {
+    fn recursos<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], m: &'a Motor, desplazar: bool) -> Res<HashMap<u32, Enlazado<'a>>> {
         let mut rec: HashMap<u32, Enlazado> = HashMap::new();
         for e in &t.enlaces {
             if let Some(i) = recurso_indice(&e.recurso).filter(|i| i & spirv::VIRTUAL != 0) {
@@ -797,14 +797,16 @@ impl Cliente {
                     }
                     None => return Err(format!("falta el buffer {indice}")),
                 },
-                spirv::Recurso::Textura { indice, .. } | spirv::Recurso::TexturaEscritura { indice, .. } => {
-                    let t = en.texturas.get(indice).ok_or_else(|| format!("falta la textura {indice}"))?;
-                    Enlazado::Textura(&self.texturas.get(t).ok_or_else(|| format!("textura {t} desconocida"))?.t)
-                }
-                spirv::Recurso::Sampler { indice } => {
-                    let s = en.samplers.get(indice).ok_or_else(|| format!("falta el sampler {indice}"))?;
-                    Enlazado::Sampler(*self.samplers.get(s).ok_or_else(|| format!("sampler {s} desconocido"))?)
-                }
+                spirv::Recurso::Textura { indice, dim, arreglo } | spirv::Recurso::TexturaEscritura { indice, dim, arreglo } => match en.texturas.get(indice) {
+                    Some(t) => Enlazado::Textura(&self.texturas.get(t).ok_or_else(|| format!("textura {t} desconocida"))?.t),
+                    // sin textura puesta (nil): Metal lo admite si el shader no la lee; una a cero de su forma
+                    None => Enlazado::Textura(m.textura_vacia(crate::motor::Forma::de_spirv(*dim, *arreglo), matches!(e.recurso, spirv::Recurso::TexturaEscritura { .. }))?),
+                },
+                spirv::Recurso::Sampler { indice } => match en.samplers.get(indice) {
+                    Some(s) => Enlazado::Sampler(*self.samplers.get(s).ok_or_else(|| format!("sampler {s} desconocido"))?),
+                    // sin sampler puesto: el de por defecto de Metal (nearest, clamp to edge)
+                    None => Enlazado::Sampler(m.sampler_constante([0x49, 0])?), // clamp_to_edge en s, t y r
+                },
                 spirv::Recurso::SamplerFijo { estado } => Enlazado::Sampler(m.sampler_constante(*estado)?),
                 spirv::Recurso::Destino { color } => Enlazado::Destino(*color),
             };

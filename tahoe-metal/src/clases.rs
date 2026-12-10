@@ -314,7 +314,7 @@ extern "C-unwind" fn cola_set_bg_prio_off(this: Id, _cmd: Sel, p: u64, _off: u16
 }
 
 extern "C-unwind" fn cola_command_buffer(this: Id, _cmd: Sel) -> Id {
-    let cb = crear(&clases().cb, CommandBuffer { cola: retener(this), ordenes: Escritor::default(), retenidos: Vec::new(), al_acabar: Vec::new(), al_programar: Vec::new(), estado: 0, error: std::ptr::null_mut(), etiqueta: std::ptr::null_mut() });
+    let cb = crear(&clases().cb, CommandBuffer { cola: retener(this), ordenes: Escritor::default(), retenidos: Vec::new(), al_acabar: Vec::new(), al_programar: Vec::new(), estado: 0, error: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), diccionario: std::ptr::null_mut() });
     // command buffer autoliberado, como en Metal
     // SAFETY: objeto recién creado.
     unsafe { objc::m0(cb, "autorelease") }
@@ -711,6 +711,10 @@ pub struct CommandBuffer {
     estado: u64,
     error: Id,
     etiqueta: Id,
+    /// `userDictionary`: diccionario propio del command buffer, creado al pedirlo. MPS (MPSCore) guarda ahí un
+    /// NSMutableArray por command buffer y lo suelta al recibirlo; si devolviéramos nil, el array se liberaría al
+    /// momento y MPS escribiría en memoria ya liberada (WindowServer caía con `-[__NSMallocBlock__ addObject:]`).
+    diccionario: Id,
 }
 etiqueta_de!(CommandBuffer);
 
@@ -726,7 +730,24 @@ impl Drop for CommandBuffer {
         soltar(self.cola);
         soltar(self.error);
         soltar(self.etiqueta);
+        soltar(self.diccionario);
     }
+}
+
+extern "C-unwind" fn cb_diccionario(this: Id, _cmd: Sel) -> Id {
+    let Some(c) = estado::<CommandBuffer>(this) else { return std::ptr::null_mut() };
+    if c.diccionario.is_null() {
+        // SAFETY: NSMutableDictionary existe con Foundation; `new` devuelve un objeto retenido (+1) que guardamos.
+        c.diccionario = unsafe { objc::m0(objc::clase("NSMutableDictionary"), "new") };
+    }
+    c.diccionario
+}
+
+/// externFunctionNames: las funciones declaradas y no definidas en la biblioteca; las de macOS no tienen (las funciones
+/// visibles externas llegan por MTLLinkedFunctions al crear el pipeline).
+extern "C-unwind" fn biblioteca_externas(_this: Id, _cmd: Sel) -> Id {
+    // SAFETY: NSArray de Foundation.
+    unsafe { objc::m0(objc::clase("NSArray"), "array") }
 }
 
 /// Llama a un bloque `void (^)(id<MTLCommandBuffer>)`.
@@ -981,6 +1002,7 @@ pub fn registrar() {
     let mut biblioteca: Vec<Metodo> = vec![
         ("newFunctionWithName:", biblioteca_funcion as Imp, "@@:@"),
         ("functionNames", biblioteca_nombres as Imp, "@@:"),
+        ("externFunctionNames", biblioteca_externas as Imp, "@@:"),
     ];
     comunes(&mut biblioteca);
     etiquetas!(biblioteca, Biblioteca);
@@ -1006,6 +1028,7 @@ pub fn registrar() {
         ("waitUntilCompleted", nada as Imp, "v@:"),
         ("waitUntilScheduled", nada as Imp, "v@:"),
         ("addCompletedHandler:", cb_handler_acabar as Imp, "v@:@?"),
+        ("userDictionary", cb_diccionario as Imp, "@@:"),
         ("addScheduledHandler:", cb_handler_programar as Imp, "v@:@?"),
         ("status", cb_estado as Imp, "Q@:"),
         ("error", cb_error as Imp, "@@:"),

@@ -379,6 +379,18 @@ extern "C-unwind" fn comp_buffers(this: Id, _cmd: Sel, bs: *const Id, offs: *con
     }
 }
 
+extern "C-unwind" fn comp_sampler_lod(this: Id, cmd: Sel, s: Id, _min: f32, _max: f32, i: u64) {
+    comp_sampler(this, cmd, s, i);
+}
+extern "C-unwind" fn comp_dispatch_type(_this: Id, _cmd: Sel) -> u64 {
+    0 // MTLDispatchTypeSerial
+}
+extern "C-unwind" fn nada_q(_this: Id, _cmd: Sel, _a: u64) {}
+extern "C-unwind" fn nada_o(_this: Id, _cmd: Sel, _a: Id) {}
+extern "C-unwind" fn nada_pq(_this: Id, _cmd: Sel, _a: *const Id, _b: u64) {}
+extern "C-unwind" fn nada_ii(_this: Id, _cmd: Sel, _a: u32, _b: u32) {}
+extern "C-unwind" fn nada_fff(_this: Id, _cmd: Sel, _a: f32, _b: f32, _c: f32) {}
+
 pub fn registrar(dispositivo: Class) {
     if CLASE.get().is_some() {
         return;
@@ -417,6 +429,14 @@ pub fn registrar(dispositivo: Class) {
         (cl.computo.cls, "setSamplerState:atIndex:", comp_sampler as Imp, "v@:@Q"),
         (cl.computo.cls, "setSamplerStates:withRange:", comp_samplers as Imp, "v@:^@{_NSRange=QQ}"),
         (cl.computo.cls, "setBuffers:offsets:withRange:", comp_buffers as Imp, "v@:^@^Q{_NSRange=QQ}"),
+        (cl.computo.cls, "setSamplerState:lodMinClamp:lodMaxClamp:atIndex:", comp_sampler_lod as Imp, "v@:@ffQ"),
+        (cl.computo.cls, "dispatchType", comp_dispatch_type as Imp, "Q@:"),
+        (cl.computo.cls, "memoryBarrierWithScope:", nada_q as Imp, "v@:Q"),
+        (cl.computo.cls, "memoryBarrierWithResources:count:", nada_pq as Imp, "v@:^@Q"),
+        // sin estado de profundidad en el servidor todavía: se aceptan y no hacen nada, como setStencilReferenceValue:
+        (crate::render::clases_render().encoder.cls, "setDepthBias:slopeScale:clamp:", nada_fff as Imp, "v@:fff"),
+        (crate::render::clases_render().encoder.cls, "setDepthClipMode:", nada_q as Imp, "v@:Q"),
+        (crate::render::clases_render().encoder.cls, "setStencilFrontReferenceValue:backReferenceValue:", nada_ii as Imp, "v@:II"),
     ] {
         objc::metodo(c, n, imp, t);
     }
@@ -430,6 +450,9 @@ pub fn registrar(dispositivo: Class) {
             ("useHeap:stages:", enc_heap_etapas as Imp, "v@:@Q"),
             ("useHeaps:count:", enc_heaps as Imp, "v@:^@Q"),
             ("useHeaps:count:stages:", enc_heaps_etapas as Imp, "v@:^@QQ"),
+            // un command buffer se ejecuta entero y en orden en el servidor: las fences no hacen falta
+            ("updateFence:", nada_o as Imp, "v@:@"),
+            ("waitForFence:", nada_o as Imp, "v@:@"),
         ] {
             objc::metodo(c, n, imp, t);
         }
