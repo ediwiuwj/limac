@@ -92,6 +92,8 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
         empuje: None,
         ranuras: Vec::new(),
         deltas: HashMap::new(),
+        indirectos: Vec::new(),
+        actual: None,
     };
     if op.desplazamientos {
         let mut r: Vec<u32> = e
@@ -119,7 +121,7 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
             let v = t.buffers[&i];
             t.b.decorate(v, Decoration::NonWritable, []);
         }
-        enlaces.push(Enlace { binding: i, recurso: Recurso::Buffer { indice: i, escritura } });
+        enlaces.push(Enlace { binding: binding_de(0, i, false), recurso: Recurso::Buffer { indice: i, escritura } });
     }
     if t.usa_demote {
         t.b.capability(Capability::DemoteToHelperInvocation);
@@ -141,8 +143,9 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
     let varyings = t.varyings_out.clone();
     let atributos = t.atributos.clone();
     let desplazamientos = t.ranuras.clone();
+    let indirectos = t.indirectos.iter().enumerate().map(|(k, &(buffer, desplazamiento, _))| Indirecto { indice: VIRTUAL | k as u32, buffer, desplazamiento }).collect();
     let spirv = t.b.module().assemble();
-    Ok(Traduccion { spirv, etapa: e.etapa, enlaces, varyings, atributos, colores, bloques: reach, maquina_de_estados: reach > 1 && !estructurado, subgrupos: t.usa_subgrupos, desplazamientos })
+    Ok(Traduccion { spirv, etapa: e.etapa, enlaces, varyings, atributos, colores, bloques: reach, maquina_de_estados: reach > 1 && !estructurado, subgrupos: t.usa_subgrupos, desplazamientos, indirectos })
 }
 
 fn nombre_air<'a>(m: &'a Module, f: &Function, callee: ValueId) -> &'a str {
@@ -782,6 +785,7 @@ impl Tr<'_> {
                 }
                 continue;
             }
+            self.actual = ins.val;
             let r = self.instruccion(&ins.inst, ins.ty).map_err(|e| format!("{e} (en {:?})", ins.inst))?;
             if self.b.selected_block().is_none() {
                 return Err(format!("{:?} cerró el bloque {bb}", ins.inst));

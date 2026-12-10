@@ -49,6 +49,14 @@ pub mod tipo {
     /// función} (las linkedFunctions del vertex y del fragment, con el mismo formato que vertex y fragment)}.
     /// Constantes: {u32 n, n × {u32 índice, u32 tipo (MTLDataType), bytes valor}}. Respuesta vacía.
     pub const PIPELINE_RENDER: u32 = 11;
+    /// driver → servidor: forma de un argument buffer (newArgumentEncoderWithBufferIndex:) {u32 biblioteca, texto
+    /// función, u32 índice de buffer}. Respuesta: {u32 tamaño, u32 alineación, u32 n, n × {u32 id, u32 desplazamiento,
+    /// u32 tamaño, u32 elementos (0 si no es un arreglo), u32 clase (0 dato, 1 textura, 2 sampler, 3 buffer, 4 otro)}};
+    /// n = 0 si la función no recibe un argument buffer ahí.
+    ///
+    /// En el argument buffer, cada recurso ocupa 8 bytes: el número de textura o de sampler, o `número de buffer << 32
+    /// | desplazamiento` (lo que dan gpuResourceID y gpuAddress).
+    pub const ARGUMENTOS: u32 = 12;
     /// servidor → driver: error (texto).
     pub const ERROR: u32 = 0xffff_ffff;
 }

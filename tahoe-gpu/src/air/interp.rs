@@ -624,6 +624,13 @@ impl Memoria {
     pub fn cargar(&mut self, m: &Module, p: &V, t: TypeId) -> Res<V> {
         let V::Ptr(r, o) = p else { return Err(format!("load de algo que no es un puntero: {p:?}")) };
         let b = self.region(*r).ok_or_else(|| format!("load de {r:?}"))?;
+        if let (Type::Ptr(_), Mem::Externa(_)) = (&m.types[t], r) {
+            // puntero en un buffer de las pruebas (argument buffers): (región externa + 1) << 32 | desplazamiento
+            let mut a = [0u8; 8];
+            a.copy_from_slice(b.get(*o as usize..*o as usize + 8).ok_or("puntero fuera del buffer")?);
+            let h = u64::from_le_bytes(a);
+            return Ok(if h >> 32 == 0 { V::Ptr(Mem::Null, 0) } else { V::Ptr(Mem::Externa((h >> 32) as u32 - 1), (h & 0xffff_ffff) as i64) });
+        }
         let n = layout::size(m, t) as usize;
         let Some(s) = b.get(*o as usize..*o as usize + n) else {
             // fuera de un buffer: 0, como con robustBufferAccess en la GPU

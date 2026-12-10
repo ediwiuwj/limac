@@ -54,6 +54,8 @@ pub enum Dato {
     Int(i64),
     /// La global de un predicado de function constant (`!{ptr @__metal_implicit_fc_pred_N, !"bool", !"nombre"}`).
     Pred(usize),
+    /// Otro nodo de metadatos (p. ej. `air.struct_type_info`).
+    Nodo(usize),
     Otro,
 }
 
@@ -117,7 +119,7 @@ fn dato(m: &Module, i: Option<usize>) -> Dato {
         },
         Some(Md::Node(ops)) => match ops.first().copied().flatten().map(|o| dato(m, Some(o))) {
             Some(Dato::Pred(g)) => Dato::Pred(g),
-            _ => Dato::Otro,
+            _ => Dato::Nodo(i),
         },
         _ => Dato::Otro,
     }
@@ -212,4 +214,65 @@ pub fn tipo(m: &Module, t: ir::TypeId) -> String {
         Some(t) => format!("{t:?}"),
         None => "?".into(),
     }
+}
+
+/// Un recurso o dato de un argument buffer, como lo describe `air.struct_type_info` (para MTLArgumentEncoder).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CampoArgumento {
+    /// `[[id(n)]]` del campo.
+    pub id: u32,
+    pub desplazamiento: u32,
+    /// Bytes del campo entero (todos los elementos si es un arreglo).
+    pub tamano: u32,
+    /// Elementos si es un arreglo (0 si no).
+    pub cuenta: u32,
+    /// 0 dato (`air.indirect_constant`), 1 textura, 2 sampler, 3 buffer, 4 otro (command buffer indirecto,
+    /// pipeline...).
+    pub clase: u32,
+}
+
+/// La forma del argument buffer que el punto de entrada `e` recibe en el buffer `buffer`: (tamaño, alineación,
+/// campos). `air.struct_type_info` es una lista plana de grupos `desplazamiento, tamaño, elementos, tipo, nombre` y
+/// pares `clave, valor`; cada recurso lleva `"air.indirect_argument", !{id, clase, "air.location_index", id, ...}`.
+pub fn campos_argumentos(m: &Module, e: &Entrada, buffer: u32) -> Option<(u32, u32, Vec<CampoArgumento>)> {
+    let d = e.argumentos.iter().find(|d| matches!(d.clase.as_str(), "air.indirect_buffer" | "air.buffer") && d.int_tras("air.location_index") == Some(buffer as i64))?;
+    let Some(Dato::Nodo(n)) = d.tras("air.struct_type_info") else { return None };
+    let tam = d.int_tras("air.arg_type_size").unwrap_or(0) as u32;
+    let alin = d.int_tras("air.arg_type_align_size").unwrap_or(8) as u32;
+    let ops: Vec<Dato> = m.md_node(*n)?.iter().map(|&o| dato(m, o)).collect();
+    let mut campos = Vec::new();
+    let mut k = 0;
+    while k + 4 < ops.len() {
+        let (Dato::Int(off), Dato::Int(tm), Dato::Int(cu)) = (&ops[k], &ops[k + 1], &ops[k + 2]) else {
+            k += 1;
+            continue;
+        };
+        let (off, tm, cu) = (*off as u32, *tm as u32, *cu as u32);
+        k += 5;
+        let mut ind = None;
+        while k + 1 < ops.len() && matches!(ops[k], Dato::Txt(_)) {
+            if let (Dato::Txt(c), Dato::Nodo(x)) = (&ops[k], &ops[k + 1]) {
+                if c == "air.indirect_argument" {
+                    ind = Some(*x);
+                }
+            }
+            k += 2;
+        }
+        let Some(x) = ind else { continue };
+        let sub: Vec<Dato> = m.md_node(x).unwrap_or(&[]).iter().map(|&o| dato(m, o)).collect();
+        let sd = Descripcion { indice: 0, clase: String::new(), datos: sub.clone() };
+        let clase = match sub.get(1) {
+            Some(Dato::Txt(c)) => match c.as_str() {
+                "air.indirect_constant" => 0,
+                "air.texture" => 1,
+                "air.sampler" => 2,
+                "air.buffer" | "air.indirect_buffer" => 3,
+                _ => 4,
+            },
+            _ => 4,
+        };
+        let id = sd.int_tras("air.location_index").unwrap_or(0) as u32;
+        campos.push(CampoArgumento { id, desplazamiento: off, tamano: tm, cuenta: cu, clase });
+    }
+    Some((tam, alin, campos))
 }

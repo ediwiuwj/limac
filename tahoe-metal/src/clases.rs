@@ -424,8 +424,10 @@ extern "C-unwind" fn buffer_length(this: Id, _cmd: Sel) -> u64 {
 extern "C-unwind" fn buffer_allocated(this: Id, _cmd: Sel) -> u64 {
     estado::<Buffer>(this).map(|b| b.proyectado as u64).unwrap_or(0)
 }
+/// Dirección de GPU: `número << 32` (desplazamiento 0), lo que entiende el servidor en un argument buffer (ver
+/// `argumentos`); el programa le suma desplazamientos.
 extern "C-unwind" fn buffer_gpu_address(this: Id, _cmd: Sel) -> u64 {
-    estado::<Buffer>(this).map(|b| b.ptr as u64).unwrap_or(0)
+    estado::<Buffer>(this).map(|b| (b.id as u64) << 32).unwrap_or(0)
 }
 extern "C-unwind" fn buffer_opciones(this: Id, _cmd: Sel) -> u64 {
     estado::<Buffer>(this).map(|b| b.opciones).unwrap_or(0)

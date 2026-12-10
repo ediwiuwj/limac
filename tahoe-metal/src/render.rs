@@ -68,7 +68,7 @@ pub struct ClasesRender {
 
 static CLASES: OnceLock<ClasesRender> = OnceLock::new();
 
-fn clases_render() -> &'static ClasesRender {
+pub(crate) fn clases_render() -> &'static ClasesRender {
     CLASES.get().expect("clases de render sin registrar")
 }
 

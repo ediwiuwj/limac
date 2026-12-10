@@ -8,6 +8,7 @@
 pub mod canal;
 pub mod clases;
 pub mod objc;
+pub mod argumentos;
 pub mod render;
 
 use std::ffi::c_void;
@@ -313,6 +314,7 @@ extern "C" fn registrar() {
         // las de render usan las básicas (clases()): primero éstas
         clases::registrar();
         render::registrar(cls);
+        argumentos::registrar(cls);
     }
     registro("TahoeMTLDevice registrada (madre _MTLDevice)");
 }

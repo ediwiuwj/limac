@@ -35,6 +35,32 @@ pub const BIND_SAMPLER: u32 = 192;
 pub const BIND_SAMPLER_FIJO: u32 = 208;
 /// Color de destino que lee el fragment shader (`[[color(n)]]` como argumento): input attachment n.
 pub const BIND_DESTINO: u32 = 240;
+/// Recursos de los argument buffers (texturas, samplers y buffers que el shader lee de la memoria de un buffer):
+/// binding `BIND_INDIRECTO + 2k` (+1 si es una textura en la que se escribe), con `k` el número de `Indirecto`.
+pub const BIND_INDIRECTO: u32 = 256;
+/// Marca de los índices de recurso que no son de Metal sino de un argument buffer (`Traduccion::indirectos`).
+pub const VIRTUAL: u32 = 0x8000_0000;
+
+/// Binding de un recurso: `base + índice` o, si el índice es de un argument buffer, el suyo.
+pub fn binding_de(base: u32, indice: u32, escritura: bool) -> u32 {
+    if indice & VIRTUAL != 0 {
+        BIND_INDIRECTO + 2 * (indice & !VIRTUAL) + escritura as u32
+    } else {
+        base + indice
+    }
+}
+
+/// Un recurso que el shader lee de un argument buffer (tier 1): lo que haya en el buffer `buffer` de Metal, en
+/// `desplazamiento` bytes desde donde se enlazó. Lo escribe el `MTLArgumentEncoder` de tahoe-metal (o el programa,
+/// con `gpuResourceID`/`gpuAddress`): el número de textura o de sampler del servidor, o `número de buffer << 32 |
+/// desplazamiento` para un buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Indirecto {
+    /// Índice con `VIRTUAL` que usan los `Recurso` de `enlaces`.
+    pub indice: u32,
+    pub buffer: u32,
+    pub desplazamiento: u32,
+}
 
 /// Push constants de los desplazamientos de buffer sin alinear (`Opciones::desplazamientos`): dónde empieza, en
 /// bytes, el arreglo de desplazamientos de cada etapa y cuántos caben. Un kernel lleva antes el tamaño de la rejilla
@@ -87,6 +113,8 @@ pub struct Traduccion {
     /// Con `Opciones::desplazamientos`: el índice de buffer de Metal de cada posición del arreglo de desplazamientos
     /// de las push constants (ver `pc_desplazamientos`). Vacío sin la opción.
     pub desplazamientos: Vec<u32>,
+    /// Recursos de argument buffers.
+    pub indirectos: Vec<Indirecto>,
 }
 
 #[derive(Default, Clone)]
@@ -215,6 +243,10 @@ struct Tr<'a> {
     ranuras: Vec<u32>,
     /// Desplazamiento en palabras de cada buffer (leído en el bloque de entrada).
     deltas: HashMap<u32, Word>,
+    /// Recursos leídos de argument buffers: (buffer, desplazamiento, clase 0 textura, 1 sampler, 2 buffer).
+    indirectos: Vec<(u32, u32, u8)>,
+    /// Valor de la instrucción que se está traduciendo.
+    actual: Option<ValueId>,
 }
 
 fn espacio(m: &Module, t: TypeId) -> Option<u32> {
@@ -453,7 +485,7 @@ impl<'a> Tr<'a> {
                 let pt = self.ptr_t(StorageClass::StorageBuffer, st);
                 let v = self.var_global(pt, StorageClass::StorageBuffer, None);
                 self.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(self.set)]);
-                self.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(i)]);
+                self.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(binding_de(0, i, false))]);
                 self.buffers.insert(i, v);
                 self.interfaz.push(v);
                 Ok((v, StorageClass::StorageBuffer))

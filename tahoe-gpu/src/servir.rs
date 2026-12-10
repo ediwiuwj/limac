@@ -304,6 +304,19 @@ impl Cliente {
                 drop(mm);
                 self.pipelines.insert(id, Pipeline { traduccion: t, por_grupo: HashMap::new(), desplazada, por_grupo_d: HashMap::new() });
             }
+            tipo::ARGUMENTOS => {
+                let (bib, func, indice) = (l.u32()?, l.texto()?, l.u32()?);
+                let datos = self.bibliotecas.get(&bib).ok_or_else(|| io(format!("biblioteca {bib} desconocida")))?;
+                let b = metallib::Biblioteca::leer(datos).map_err(io)?;
+                let f = b.funciones.iter().find(|f| f.nombre == func).ok_or_else(|| io(format!("la biblioteca no tiene «{func}»")))?;
+                let m = air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)?;
+                let forma = air::entradas(&m).first().and_then(|ent| air::campos_argumentos(&m, ent, indice));
+                let (tam, alin, campos) = forma.unwrap_or((0, 8, Vec::new()));
+                e.u32(tam).u32(alin).u32(campos.len() as u32);
+                for c in campos {
+                    e.u32(c.id).u32(c.desplazamiento).u32(c.tamano).u32(c.cuenta).u32(c.clase);
+                }
+            }
             tipo::COMANDOS => {
                 let ordenes = l.bytes()?.to_vec();
                 match self.ejecutar(&ordenes) {
@@ -593,7 +606,8 @@ impl Cliente {
                             p.por_grupo.insert(grupo, pc);
                         }
                         let p = &self.pipelines[&id];
-                        for t in enl[2].texturas.values() {
+                        let indirectas = self.texturas_indirectas(&p.traduccion, &enl[2], &temporales)?;
+                        for t in enl[2].texturas.values().chain(indirectas.iter().map(|(t, _)| t)) {
                             if let Some(tx) = self.texturas.get(t) {
                                 Self::sincronizar(&m, tx, true)?;
                             }
@@ -611,6 +625,11 @@ impl Cliente {
                                 if let Some(tx) = enl[2].texturas.get(&indice).and_then(|t| self.texturas.get(t)) {
                                     Self::sincronizar(&m, tx, false)?;
                                 }
+                            }
+                        }
+                        for (t, _) in indirectas.iter().filter(|x| x.1) {
+                            if let Some(tx) = self.texturas.get(t) {
+                                Self::sincronizar(&m, tx, false)?;
                             }
                         }
                     }
@@ -718,6 +737,10 @@ impl Cliente {
     fn recursos<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], m: &Motor, desplazar: bool) -> Res<HashMap<u32, Enlazado<'a>>> {
         let mut rec: HashMap<u32, Enlazado> = HashMap::new();
         for e in &t.enlaces {
+            if let Some(i) = recurso_indice(&e.recurso).filter(|i| i & spirv::VIRTUAL != 0) {
+                rec.insert(e.binding, self.indirecto(t, en, temporales, i, &e.recurso)?);
+                continue;
+            }
             let x = match &e.recurso {
                 spirv::Recurso::Buffer { indice, .. } => match en.buffers.get(indice) {
                     Some(Origen::Temporal(k)) => Enlazado::Buffer(&temporales[*k]),
@@ -750,6 +773,69 @@ impl Cliente {
         Ok(rec)
     }
 
+    /// Un recurso de argument buffer (`spirv::Indirecto`): lo que diga el buffer en su sitio. Un puntero nulo a buffer
+    /// se enlaza al propio argument buffer (el shader no debería leerlo).
+    fn indirecto<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], indice: u32, r: &spirv::Recurso) -> Res<Enlazado<'a>> {
+        let (h, propio, ind) = self.leer_indirecto(t, en, temporales, indice)?;
+        Ok(match r {
+            spirv::Recurso::Buffer { .. } => {
+                if h == 0 {
+                    Enlazado::Buffer(propio)
+                } else {
+                    let b = (h >> 32) as u32;
+                    Enlazado::Buffer(self.buffers.get(&b).and_then(|x| x.buf.as_ref()).ok_or_else(|| format!("argument buffer {ind}: buffer {b} desconocido"))?)
+                }
+            }
+            spirv::Recurso::Textura { .. } | spirv::Recurso::TexturaEscritura { .. } => {
+                let tx = h as u32;
+                Enlazado::Textura(&self.texturas.get(&tx).ok_or_else(|| format!("argument buffer {ind}: textura {tx} desconocida"))?.t)
+            }
+            spirv::Recurso::Sampler { .. } => {
+                let sm = h as u32;
+                Enlazado::Sampler(*self.samplers.get(&sm).ok_or_else(|| format!("argument buffer {ind}: sampler {sm} desconocido"))?)
+            }
+            otro => return Err(format!("recurso indirecto inesperado: {otro:?}")),
+        })
+    }
+
+    /// Texturas que un shader lee o escribe por argument buffers: (número del servidor, si se escribe). Se
+    /// sincronizan con sus IOSurfaces como las demás.
+    fn texturas_indirectas(&self, t: &spirv::Traduccion, en: &Enlaces, temporales: &[Buffer]) -> Res<Vec<(u32, bool)>> {
+        let mut v = Vec::new();
+        for e in &t.enlaces {
+            let (indice, escritura) = match e.recurso {
+                spirv::Recurso::Textura { indice, .. } => (indice, false),
+                spirv::Recurso::TexturaEscritura { indice, .. } => (indice, true),
+                _ => continue,
+            };
+            if indice & spirv::VIRTUAL != 0 {
+                v.push((self.leer_indirecto(t, en, temporales, indice)?.0 as u32, escritura));
+            }
+        }
+        Ok(v)
+    }
+
+    /// Lo que hay en el argument buffer para el recurso `indice`, el propio argument buffer y su índice de Metal.
+    fn leer_indirecto<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], indice: u32) -> Res<(u64, &'a Buffer, u32)> {
+        let ind = t.indirectos.iter().find(|x| x.indice == indice).ok_or_else(|| format!("recurso indirecto {indice:x} desconocido"))?;
+        let (ptr, len, off, propio) = match en.buffers.get(&ind.buffer) {
+            Some(Origen::Temporal(k)) => (temporales[*k].ptr as *const u8, temporales[*k].len, 0u64, &temporales[*k]),
+            Some(Origen::Buffer(b, off)) => {
+                let bc = self.buffers.get(b).ok_or_else(|| format!("buffer {b} desconocido"))?;
+                (bc.ptr as *const u8, bc.len, *off, bc.buf.as_ref().ok_or_else(|| format!("buffer {b} sin memoria de GPU"))?)
+            }
+            None => return Err(format!("falta el argument buffer {}", ind.buffer)),
+        };
+        let pos = off as usize + ind.desplazamiento as usize;
+        if pos + 8 > len {
+            return Err(format!("argument buffer {}: el recurso en {pos} cae fuera ({len} bytes)", ind.buffer));
+        }
+        let mut a = [0u8; 8];
+        // SAFETY: `ptr` apunta a `len` bytes mapeados (memoria compartida del buffer o temporal) y pos + 8 <= len.
+        unsafe { std::ptr::copy_nonoverlapping(ptr.add(pos), a.as_mut_ptr(), 8) };
+        Ok((u64::from_le_bytes(a), propio, ind.buffer))
+    }
+
     /// Un pase de render: pipelines por topología, IOSurfaces al día, dibujos y vuelta de los attachments a sus IOSurfaces.
     fn pase(&mut self, m: &Motor, colores: &[(u32, u32, u32, Carga, bool)], dibujos: &[DibujoDesc], temporales: &[Buffer]) -> Res<()> {
         // pipelines (fase mutable); la variante con desplazamientos si algún buffer está sin alinear
@@ -780,13 +866,20 @@ impl Cliente {
                 }
             }
         }
+        let mut escritas_ind = Vec::new();
         for d in dibujos {
+            let r = d.est.pipeline.and_then(|id| self.renders.get(&id)).ok_or("dibujo sin pipeline de render")?;
             for k in 0..2 {
-                for t in d.enl[k].texturas.values() {
+                let ind = match if k == 0 { Some(&r.v) } else { r.f.as_ref() } {
+                    Some(t) => self.texturas_indirectas(t, &d.enl[k], temporales)?,
+                    None => Vec::new(),
+                };
+                for t in d.enl[k].texturas.values().chain(ind.iter().map(|(t, _)| t)) {
                     if let Some(tx) = self.texturas.get(t) {
                         Self::sincronizar(m, tx, true)?;
                     }
                 }
+                escritas_ind.extend(ind.into_iter().filter(|x| x.1).map(|x| x.0));
             }
         }
         let cps: Vec<ColorPase> = colores
@@ -841,6 +934,11 @@ impl Cliente {
             });
         }
         m.pase_render(&cps, &ds)?;
+        for t in &escritas_ind {
+            if let Some(tx) = self.texturas.get(t) {
+                Self::sincronizar(m, tx, false)?;
+            }
+        }
         // attachments → sus IOSurfaces
         for (t, _, _, _, guardar) in colores {
             if *guardar {
@@ -850,6 +948,14 @@ impl Cliente {
             }
         }
         Ok(())
+    }
+}
+
+/// Índice de Metal (o de argument buffer, con `spirv::VIRTUAL`) de un recurso.
+fn recurso_indice(r: &spirv::Recurso) -> Option<u32> {
+    match r {
+        spirv::Recurso::Buffer { indice, .. } | spirv::Recurso::Textura { indice, .. } | spirv::Recurso::TexturaEscritura { indice, .. } | spirv::Recurso::Sampler { indice } => Some(*indice),
+        _ => None,
     }
 }
 

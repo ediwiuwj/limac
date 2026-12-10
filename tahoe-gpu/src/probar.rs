@@ -63,6 +63,11 @@ pub fn probar(a: Vec<String>) -> Res<()> {
     }
     let desp = desplazar as usize;
     println!("{nombre}: {} palabras de SPIR-V, enlaces: {:?}", t.spirv.len(), t.enlaces.iter().map(|x| x.binding).collect::<Vec<_>>());
+    for b in t.indirectos.iter().map(|x| x.buffer).collect::<std::collections::BTreeSet<_>>() {
+        if let Some((tam, alin, campos)) = air::campos_argumentos(&m, &e, b) {
+            println!("argument buffer {b}: {tam} bytes (alineación {alin}), campos {:?}", campos.iter().map(|c| (c.id, c.desplazamiento, c.clase)).collect::<Vec<_>>());
+        }
+    }
 
     // recursos: buffers con un patrón; texturas de entrada 512×512 y de salida ancho×alto (RGBA32F)
     let fmt = vk::Format::R32G32B32A32_SFLOAT;
@@ -116,6 +121,17 @@ pub fn probar(a: Vec<String>) -> Res<()> {
             Recurso::Destino { .. } => return Err("un kernel no lee colores de destino".into()),
         }
     }
+    // argument buffers: en cada recurso, lo que escribiría el MTLArgumentEncoder. La GPU solo lee de ahí el
+    // desplazamiento de un buffer (los 32 bits bajos: con TAHOE_GPU_DESPLAZAR, el resto sin alinear, porque las
+    // pruebas enlazan todos los buffers en `base`); la CPU lee (región + 1) << 32 (ver interp::cargar)
+    let orden: Vec<u32> = buffers.keys().copied().collect();
+    for ind in &t.indirectos {
+        let es_tex = t.enlaces.iter().any(|x| matches!(x.recurso, Recurso::Textura { indice, .. } | Recurso::TexturaEscritura { indice, .. } if indice == ind.indice));
+        let region = if es_tex { Some(1000 + ind.indice as u64) } else { orden.iter().position(|&b| b == ind.indice).map(|p| p as u64) };
+        let h = region.map(|r| (r + 1) << 32 | if es_tex { 0 } else { (desp - base as usize) as u64 }).unwrap_or(0);
+        let pos = desp + ind.desplazamiento as usize;
+        buffers[&ind.buffer].bytes()[pos..pos + 8].copy_from_slice(&h.to_le_bytes());
+    }
     // copias para la CPU (antes de que la GPU escriba)
     let mut mem_cpu: HashMap<u32, Vec<u8>> = buffers.iter().map(|(&k, b)| (k, b.bytes()[desp..desp + BUF].to_vec())).collect();
     let mut rec: HashMap<u32, Enlazado> = HashMap::new();
@@ -136,7 +152,13 @@ pub fn probar(a: Vec<String>) -> Res<()> {
     // termina en un número razonable de pasos, no se lanza en la GPU (se colgaría)
     let t0 = std::time::Instant::now();
     let mut memoria = Memoria::nueva(&m);
-    let orden_buf: Vec<u32> = mem_cpu.keys().copied().collect();
+    for ind in &t.indirectos {
+        let pos = ind.desplazamiento as usize;
+        if let Some(b) = mem_cpu.get_mut(&ind.buffer) {
+            b[pos..pos + 4].fill(0); // en la CPU cada región empieza en su sitio
+        }
+    }
+    let orden_buf = orden;
     for k in &orden_buf {
         memoria.externas.push(std::mem::take(mem_cpu.get_mut(k).unwrap()));
     }

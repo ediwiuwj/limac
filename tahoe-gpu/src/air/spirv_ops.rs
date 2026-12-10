@@ -299,6 +299,11 @@ impl Tr<'_> {
             }
             Inst::Load { ptr, .. } => {
                 let p = self.tv(*ptr)?;
+                if let (Type::Ptr(_), TV::Ptr(Base::Buf(i), o)) = (&m.types[ty], &p) {
+                    if i & VIRTUAL == 0 {
+                        return self.cargar_indirecto(*i, *o).map(Some);
+                    }
+                }
                 TV::Id(self.cargar_tv(p, ty)?)
             }
             Inst::Store { ptr, val, .. } => {
@@ -1261,7 +1266,7 @@ impl Tr<'_> {
         let pt = self.ptr_t(StorageClass::UniformConstant, it);
         let v = self.var_global(pt, StorageClass::UniformConstant, None);
         self.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(self.set)]);
-        let binding = if escritura { BIND_TEXTURA_ESCRITURA } else { BIND_TEXTURA } + idx;
+        let binding = binding_de(if escritura { BIND_TEXTURA_ESCRITURA } else { BIND_TEXTURA }, idx, escritura);
         self.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(binding)]);
         if escritura {
             self.b.decorate(v, Decoration::NonReadable, []);
@@ -1281,7 +1286,7 @@ impl Tr<'_> {
         let v = self.var_global(pt, StorageClass::UniformConstant, None);
         self.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(self.set)]);
         let (binding, recurso) = match s {
-            Smp::Arg(i) => (BIND_SAMPLER + i, Recurso::Sampler { indice: i }),
+            Smp::Arg(i) => (binding_de(BIND_SAMPLER, i, false), Recurso::Sampler { indice: i }),
             Smp::Fijo(g) => {
                 let k = self.enlaces.iter().filter(|e| matches!(e.recurso, Recurso::SamplerFijo { .. })).count() as u32;
                 let b = self.mem.globales.get(g).cloned().unwrap_or_default();
@@ -1324,6 +1329,51 @@ impl Tr<'_> {
             TV::C(V::Vec(es)) if es.iter().any(|e| e.int().unwrap_or(0) != 0) => Some(self.id(v)?),
             TV::C(V::Int(_, x)) if x != 0 => Some(self.id(v)?),
             _ => None,
+        })
+    }
+
+    /// Un recurso guardado en un argument buffer (tier 1): un puntero que se lee del buffer `buf` en `o`. Qué es se
+    /// sabe por cómo se usa (primer argumento de una función de texturas: textura; segundo: sampler; si no, puntero a
+    /// un buffer). El shader no lo lee de la memoria salvo el desplazamiento de un buffer: el servidor enlaza lo que
+    /// diga el buffer en el binding del recurso (ver `Indirecto`).
+    fn cargar_indirecto(&mut self, buf: u32, o: Off) -> Res<TV> {
+        let Off::C(c) = o else { return Err(format!("recurso del argument buffer {buf} con índice dinámico (arreglo de recursos)")) };
+        let v = self.actual.ok_or("load sin valor")?;
+        let mut clase = 2u8;
+        'usos: for bb in &self.f.blocks {
+            for ins in &bb.insts {
+                if let Inst::Call { callee, args, .. } = &ins.inst {
+                    if super::nombre_air(self.m, self.f, *callee).contains("texture") {
+                        if args.first() == Some(&v) {
+                            clase = 0;
+                            break 'usos;
+                        }
+                        if args.get(1) == Some(&v) {
+                            clase = 1;
+                            break 'usos;
+                        }
+                    }
+                }
+            }
+        }
+        let c = u32::try_from(c).map_err(|_| "desplazamiento negativo en un argument buffer")?;
+        let k = match self.indirectos.iter().position(|x| *x == (buf, c, clase)) {
+            Some(k) => k,
+            None => {
+                self.indirectos.push((buf, c, clase));
+                self.indirectos.len() - 1
+            }
+        } as u32;
+        let idx = VIRTUAL | k;
+        Ok(match clase {
+            0 => TV::Tex(idx),
+            1 => TV::Smp(Smp::Arg(idx)),
+            _ => {
+                // el desplazamiento del buffer va en los 32 bits bajos de lo que hay en el argument buffer
+                let (p, _) = self.palabra(Base::Buf(buf), Off::C(c as i64))?;
+                let w = self.b.load(self.t_u32, None, p, None, []).unwrap();
+                TV::Ptr(Base::Buf(idx), Off::Id(w))
+            }
         })
     }
 
