@@ -113,6 +113,7 @@ pub fn probar(a: Vec<String>) -> Res<()> {
             Recurso::Sampler { .. } | Recurso::SamplerFijo { .. } => {
                 samplers.insert(en.binding, motor.sampler(false)?);
             }
+            Recurso::Destino { .. } => return Err("un kernel no lee colores de destino".into()),
         }
     }
     // copias para la CPU (antes de que la GPU escriba)

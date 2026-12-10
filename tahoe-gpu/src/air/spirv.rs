@@ -33,6 +33,8 @@ pub const BIND_TEXTURA: u32 = 32;
 pub const BIND_TEXTURA_ESCRITURA: u32 = 160;
 pub const BIND_SAMPLER: u32 = 192;
 pub const BIND_SAMPLER_FIJO: u32 = 208;
+/// Color de destino que lee el fragment shader (`[[color(n)]]` como argumento): input attachment n.
+pub const BIND_DESTINO: u32 = 240;
 
 /// Push constants de los desplazamientos de buffer sin alinear (`Opciones::desplazamientos`): dónde empieza, en
 /// bytes, el arreglo de desplazamientos de cada etapa y cuántos caben. Un kernel lleva antes el tamaño de la rejilla
@@ -56,6 +58,9 @@ pub enum Recurso {
     Sampler { indice: u32 },
     /// Sampler constante del shader: el estado de 64 bits de Metal (filtros, direcciones...).
     SamplerFijo { estado: [u64; 2] },
+    /// El color de destino del attachment `color` (lectura del framebuffer, `[[color(n)]]` como argumento): input
+    /// attachment del mismo color que se está dibujando.
+    Destino { color: u32 },
 }
 
 #[derive(Debug, Clone)]

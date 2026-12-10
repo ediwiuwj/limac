@@ -81,6 +81,8 @@ pub struct PipelineRender {
     pase: vk::RenderPass,
     /// La variante con desplazamientos de buffer: push constants de vertex (0..64) y fragment (64..128).
     empuje: bool,
+    /// el fragment lee el color de destino: hace falta una barrera tras los dibujos anteriores
+    lee_destino: bool,
 }
 
 fn tipo_descriptor(r: &Recurso) -> vk::DescriptorType {
@@ -89,6 +91,7 @@ fn tipo_descriptor(r: &Recurso) -> vk::DescriptorType {
         Recurso::Textura { .. } => vk::DescriptorType::SAMPLED_IMAGE,
         Recurso::TexturaEscritura { .. } => vk::DescriptorType::STORAGE_IMAGE,
         Recurso::Sampler { .. } | Recurso::SamplerFijo { .. } => vk::DescriptorType::SAMPLER,
+        Recurso::Destino { .. } => vk::DescriptorType::INPUT_ATTACHMENT,
     }
 }
 
@@ -146,9 +149,19 @@ fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::Attac
         })
         .collect();
     let refs: Vec<vk::AttachmentReference> = (0..formatos.len() as u32).map(|i| vk::AttachmentReference::default().attachment(i).layout(vk::ImageLayout::GENERAL)).collect();
-    let sub = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&refs)];
+    // cada color es también input attachment (el fragment puede leer el destino, `[[color(n)]]`), siempre, para que
+    // todos los pases con los mismos formatos sean compatibles; la autodependencia permite la barrera entre dibujos
+    let sub = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&refs).input_attachments(&refs)];
+    let dep = [vk::SubpassDependency::default()
+        .src_subpass(0)
+        .dst_subpass(0)
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+        .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ)
+        .dependency_flags(vk::DependencyFlags::BY_REGION)];
     // SAFETY: estructuras válidas de este dispositivo.
-    unsafe { d.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&att).subpasses(&sub), None) }.map_err(err("vkCreateRenderPass"))
+    unsafe { d.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&att).subpasses(&sub).dependencies(&dep), None) }.map_err(err("vkCreateRenderPass"))
 }
 
 impl Motor {
@@ -233,7 +246,8 @@ impl Motor {
                 d.destroy_shader_module(sm, None);
             }
             let pipeline = r.map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e:?}"))?[0];
-            Ok(PipelineRender { pipeline, layout, sets, enlaces, pase, empuje })
+            let lee_destino = desc.fragment.is_some_and(|f| f.enlaces.iter().any(|e| matches!(e.recurso, Recurso::Destino { .. })));
+            Ok(PipelineRender { pipeline, layout, sets, enlaces, pase, empuje, lee_destino })
         }
     }
 
@@ -297,7 +311,8 @@ impl Motor {
                             Some(Enlazado::BufferDesde(buf, off)) => binfos.push((b, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(*off).range(vk::WHOLE_SIZE))),
                             Some(Enlazado::Textura(t)) => iinfos.push((b, ty, vk::DescriptorImageInfo::default().image_view(t.vista).image_layout(vk::ImageLayout::GENERAL))),
                             Some(Enlazado::Sampler(s)) => iinfos.push((b, ty, vk::DescriptorImageInfo::default().sampler(*s))),
-                            None => {
+                            Some(Enlazado::Destino(c)) if (*c as usize) < vistas.len() => iinfos.push((b, ty, vk::DescriptorImageInfo::default().image_view(vistas[*c as usize]).image_layout(vk::ImageLayout::GENERAL))),
+                            Some(Enlazado::Destino(_)) | None => {
                                 d.destroy_descriptor_pool(pool, None);
                                 d.destroy_framebuffer(fb, None);
                                 d.destroy_render_pass(pase, None);
@@ -322,8 +337,13 @@ impl Motor {
             let r = self.una_vez(|d, cb| {
                 let bi = vk::RenderPassBeginInfo::default().render_pass(pase).framebuffer(fb).render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: ancho, height: alto } }).clear_values(&limpiar);
                 d.cmd_begin_render_pass(cb, &bi, vk::SubpassContents::INLINE);
-                for (dib, sets) in dibujos.iter().zip(&sets_por_dibujo) {
+                for (k, (dib, sets)) in dibujos.iter().zip(&sets_por_dibujo).enumerate() {
                     let p = dib.pipeline;
+                    if p.lee_destino && k > 0 {
+                        // lo que escribieron los dibujos anteriores, visible para el input attachment
+                        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE).dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ)];
+                        d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::DependencyFlags::BY_REGION, &mb, &[], &[]);
+                    }
                     d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
                     d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, sets, &[]);
                     if p.empuje {

@@ -80,6 +80,8 @@ pub enum Enlazado<'a> {
     BufferDesde(&'a Buffer, u64),
     Textura(&'a Textura),
     Sampler(vk::Sampler),
+    /// el color n del pase que se está dibujando, como input attachment (solo en fragment)
+    Destino(u32),
 }
 
 fn tipo_descriptor(r: &Recurso) -> vk::DescriptorType {
@@ -88,6 +90,7 @@ fn tipo_descriptor(r: &Recurso) -> vk::DescriptorType {
         Recurso::Textura { .. } => vk::DescriptorType::SAMPLED_IMAGE,
         Recurso::TexturaEscritura { .. } => vk::DescriptorType::STORAGE_IMAGE,
         Recurso::Sampler { .. } | Recurso::SamplerFijo { .. } => vk::DescriptorType::SAMPLER,
+        Recurso::Destino { .. } => vk::DescriptorType::INPUT_ATTACHMENT,
     }
 }
 
@@ -253,7 +256,8 @@ impl Motor {
             u |= vk::ImageUsageFlags::STORAGE;
         }
         if p.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-            u |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            // también input attachment: un fragment puede leer el color de destino (`[[color(n)]]` como argumento)
+            u |= vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT;
         }
         if p.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
             u |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
@@ -454,6 +458,10 @@ impl Motor {
                     Some(Enlazado::BufferDesde(buf, off)) => binfos.push((b, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(*off).range(vk::WHOLE_SIZE))),
                     Some(Enlazado::Textura(t)) => iinfos.push((b, ty, vk::DescriptorImageInfo::default().image_view(t.vista).image_layout(vk::ImageLayout::GENERAL))),
                     Some(Enlazado::Sampler(s)) => iinfos.push((b, ty, vk::DescriptorImageInfo::default().sampler(*s))),
+                    Some(Enlazado::Destino(_)) => {
+                        d.destroy_descriptor_pool(pool, None);
+                        return Err(format!("binding {b}: color de destino en un kernel"));
+                    }
                     None => return Err(format!("falta el recurso del binding {b}")),
                 }
             }

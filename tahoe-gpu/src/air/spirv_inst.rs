@@ -511,6 +511,7 @@ impl Tr<'_> {
                     self.varyings_out.push((nombre, loc));
                     TV::Id(self.b.load(st, None, var, None, []).unwrap())
                 }
+                "air.render_target" if self.ent.etapa == Etapa::Fragment => TV::Id(self.leer_destino(d, t_arg)?),
                 otra => return Err(format!("argumento {otra} sin soporte aún")),
             };
             self.vals[v] = Some(tv);
@@ -559,6 +560,43 @@ impl Tr<'_> {
             self.salidas.push((var, d.clone()));
         }
         Ok(())
+    }
+
+    /// `[[color(n)]]` como argumento del fragment: el color que ya hay en el attachment n en este píxel, leído como
+    /// input attachment (subpassLoad) del mismo attachment que se dibuja.
+    fn leer_destino(&mut self, d: &Descripcion, t_arg: TypeId) -> Res<Word> {
+        let rt = d.propios().first().and_then(|x| match x { super::super::Dato::Int(i) => Some(*i as u32), _ => None }).unwrap_or(0);
+        let (e, n) = match self.m.types[t_arg] {
+            Type::Vector(n, e) => (e, n),
+            _ => (t_arg, 1),
+        };
+        let muestra = if matches!(self.m.types[e], Type::Int(_)) { self.t_u32 } else { self.t_f32 };
+        self.capacidades.push(Capability::InputAttachment);
+        let it = self.b.type_image(muestra, Dim::DimSubpassData, 0, 0, 0, 2, ImageFormat::Unknown, None);
+        let pt = self.ptr_t(StorageClass::UniformConstant, it);
+        let var = self.var_global(pt, StorageClass::UniformConstant, None);
+        let binding = BIND_DESTINO + rt;
+        self.b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(self.set)]);
+        self.b.decorate(var, Decoration::Binding, [Operand::LiteralBit32(binding)]);
+        self.b.decorate(var, Decoration::InputAttachmentIndex, [Operand::LiteralBit32(rt)]);
+        self.interfaz.push(var);
+        if !self.enlaces.iter().any(|x| x.binding == binding) {
+            self.enlaces.push(Enlace { binding, recurso: Recurso::Destino { color: rt } });
+        }
+        let img = self.b.load(it, None, var, None, []).unwrap();
+        let iv2 = self.vec_t(self.t_i32, 2);
+        let cero = self.c32(self.t_i32, 0);
+        let coord = self.b.constant_composite(iv2, [cero, cero]);
+        let v4 = self.vec_t(muestra, 4);
+        let x = self.b.image_read(v4, None, img, coord, None, []).unwrap();
+        Ok(match n {
+            4 => x,
+            1 => self.b.composite_extract(muestra, None, x, [0]).unwrap(),
+            _ => {
+                let vt = self.vec_t(muestra, n);
+                self.b.vector_shuffle(vt, None, x, x, (0..n).collect::<Vec<u32>>()).unwrap()
+            }
+        })
     }
 
     fn leer_entero(&mut self, bi: BuiltIn) -> Res<Word> {

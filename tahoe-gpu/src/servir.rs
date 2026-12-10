@@ -725,6 +725,7 @@ impl Cliente {
                     Enlazado::Sampler(*self.samplers.get(s).ok_or_else(|| format!("sampler {s} desconocido"))?)
                 }
                 spirv::Recurso::SamplerFijo { estado } => Enlazado::Sampler(m.sampler_constante(*estado)?),
+                spirv::Recurso::Destino { color } => Enlazado::Destino(*color),
             };
             rec.insert(e.binding, x);
         }

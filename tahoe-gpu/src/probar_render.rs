@@ -20,8 +20,93 @@ fn traducir(b: &metallib::Biblioteca, nombre: &str, op: &spirv::Opciones) -> Res
     spirv::traducir(&m, &e, op)
 }
 
+/// `probar-render vert.bc frag.bc` (pruebas/vert.ll y pruebas/frag.ll): el vertex lee las posiciones de un storage
+/// buffer y el fragment devuelve el color de destino con rojo y azul cambiados (`[[color(0)]]` como argumento). Sobre
+/// rojo, un dibujo deja azul la mitad de abajo a la izquierda; dos dibujos seguidos la dejan roja otra vez (el segundo
+/// tiene que ver lo que escribió el primero). Con TAHOE_GPU_DESPLAZAR=n el buffer de posiciones va n bytes dentro.
+fn probar_destino(rv: &str, rf: &str) -> Res<()> {
+    let leer = |ruta: &str, op: &spirv::Opciones| -> Res<spirv::Traduccion> {
+        let d = std::fs::read(ruta).map_err(|e| format!("{ruta}: {e}"))?;
+        let m = air::ir::leer(&d)?;
+        let e = air::entradas(&m).into_iter().next().ok_or("sin entrada")?;
+        spirv::traducir(&m, &e, op)
+    };
+    let desplazar: u64 = std::env::var("TAHOE_GPU_DESPLAZAR").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let v = leer(rv, &spirv::Opciones { set: 0, desplazamientos: desplazar > 0, ..Default::default() })?;
+    let f = leer(rf, &spirv::Opciones { set: 1, ..Default::default() })?;
+    println!("vertex: enlaces {:?}, desplazamientos {:?}; fragment: enlaces {:?}", v.enlaces, v.desplazamientos, f.enlaces);
+    let m = Motor::new()?;
+    let alin = m.alineacion_buffer();
+    let fmt = vk::Format::B8G8R8A8_UNORM;
+    let p = m.pipeline_render(&DescRender {
+        vertex: &v,
+        fragment: Some(&f),
+        atributos: Vec::new(),
+        enlaces_vertices: Vec::new(),
+        colores: vec![(fmt, Mezcla::default())],
+        topologia: vk::PrimitiveTopology::TRIANGLE_LIST,
+    })?;
+    let pos = m.buffer(4096)?;
+    let vs: [[f32; 4]; 3] = [[-1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0], [-1.0, 1.0, 0.0, 1.0]];
+    let o = desplazar as usize;
+    for (i, x) in vs.iter().flatten().enumerate() {
+        pos.bytes()[o + i * 4..o + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+    }
+    let mut bien = true;
+    for veces in [1usize, 2] {
+        let tx = m.textura(64, 64, fmt)?;
+        let colores = [ColorPase { textura: &tx, nivel: 0, capa: 0, carga: Carga::Limpiar([1.0, 0.0, 0.0, 1.0]), guardar: true }];
+        let dibujo = || {
+            let mut rv: HashMap<u32, Enlazado> = HashMap::new();
+            rv.insert(0, Enlazado::BufferDesde(&pos, desplazar - desplazar % alin));
+            let mut rf: HashMap<u32, Enlazado> = HashMap::new();
+            for e in &f.enlaces {
+                if let spirv::Recurso::Destino { color } = e.recurso {
+                    rf.insert(e.binding, Enlazado::Destino(color));
+                }
+            }
+            Dibujo {
+                pipeline: &p,
+                recursos: [rv, rf],
+                vertices: Vec::new(),
+                indices: None,
+                primero: 0,
+                cuenta: 3,
+                instancias: 1,
+                primera_instancia: 0,
+                base_vertice: 0,
+                viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
+                deltas: [v.desplazamientos.iter().map(|_| (desplazar % alin) as u32).collect(), Vec::new()],
+                tijera: None,
+                cull: vk::CullModeFlags::NONE,
+                horario: false,
+            }
+        };
+        let dibujos: Vec<Dibujo> = (0..veces).map(|_| dibujo()).collect();
+        m.pase_render(&colores, &dibujos)?;
+        let down = m.buffer(64 * 64 * 4)?;
+        m.copiar(&tx, &down, false)?;
+        let px = |x: usize, y: usize| -> [u8; 4] { down.bytes()[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].try_into().unwrap() };
+        let (abajo_izq, arriba_der) = (px(8, 56), px(56, 8));
+        // BGRA: rojo [0, 0, 255, 255], azul [255, 0, 0, 255]
+        let esperado: [u8; 4] = if veces == 1 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+        let ok = abajo_izq == esperado && arriba_der == [0, 0, 255, 255];
+        println!("{veces} dibujo(s): abajo a la izquierda {abajo_izq:?} (esperado {esperado:?}), arriba a la derecha {arriba_der:?}: {}", if ok { "CORRECTO" } else { "MAL" });
+        bien &= ok;
+    }
+    p.destruir(&m);
+    if bien {
+        Ok(())
+    } else {
+        Err("el render con el color de destino no da lo esperado".into())
+    }
+}
+
 pub fn probar_render(a: Vec<String>) -> Res<()> {
-    let ruta = a.first().ok_or("uso: tahoe-gpu probar-render <default.metallib de QuartzCore>")?;
+    if let [rv, rf] = &a[..] {
+        return probar_destino(rv, rf);
+    }
+    let ruta = a.first().ok_or("uso: tahoe-gpu probar-render <default.metallib de QuartzCore> | <vert.bc> <frag.bc>")?;
     let d = std::fs::read(ruta).map_err(|e| format!("{ruta}: {e}"))?;
     let b = metallib::Biblioteca::leer(&d)?;
     let v = traducir(&b, "std_vert0_lpf", &spirv::Opciones { set: 0, ..Default::default() })?;
