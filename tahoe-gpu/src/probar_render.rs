@@ -78,6 +78,7 @@ pub fn probar_render(a: Vec<String>) -> Res<()> {
         primera_instancia: 0,
         base_vertice: 0,
         viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
+        deltas: Default::default(),
         tijera: None,
         cull: vk::CullModeFlags::NONE,
         horario: false,

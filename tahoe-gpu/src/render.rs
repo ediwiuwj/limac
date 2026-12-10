@@ -79,6 +79,8 @@ pub struct PipelineRender {
     sets: [vk::DescriptorSetLayout; 2],
     enlaces: [Vec<(u32, vk::DescriptorType)>; 2],
     pase: vk::RenderPass,
+    /// La variante con desplazamientos de buffer: push constants de vertex (0..64) y fragment (64..128).
+    empuje: bool,
 }
 
 fn tipo_descriptor(r: &Recurso) -> vk::DescriptorType {
@@ -123,6 +125,8 @@ pub struct Dibujo<'a> {
     pub tijera: Option<[i32; 4]>,
     pub cull: vk::CullModeFlags,
     pub horario: bool,
+    /// Desplazamientos de buffer del vertex y del fragment (variante con desplazamientos; si no, vacíos).
+    pub deltas: [Vec<u32>; 2],
 }
 
 fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::AttachmentLoadOp], guardar: &[bool]) -> Res<vk::RenderPass> {
@@ -164,7 +168,13 @@ impl Motor {
                     enlaces[k].iter().map(|&(b, ty)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(1).stage_flags(flags[k])).collect();
                 sets[k] = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None).map_err(err("dsl"))?;
             }
-            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None).map_err(err("pl"))?;
+            let empuje = etapas.iter().flatten().any(|t| !t.desplazamientos.is_empty());
+            let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
+            let mut lci = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
+            if empuje {
+                lci = lci.push_constant_ranges(&pc);
+            }
+            let layout = d.create_pipeline_layout(&lci, None).map_err(err("pl"))?;
             let formatos: Vec<vk::Format> = desc.colores.iter().map(|c| c.0).collect();
             let pase = pase_compatible(d, &formatos, &[], &[])?;
             let mut modulos = Vec::new();
@@ -223,7 +233,7 @@ impl Motor {
                 d.destroy_shader_module(sm, None);
             }
             let pipeline = r.map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e:?}"))?[0];
-            Ok(PipelineRender { pipeline, layout, sets, enlaces, pase })
+            Ok(PipelineRender { pipeline, layout, sets, enlaces, pase, empuje })
         }
     }
 
@@ -316,6 +326,16 @@ impl Motor {
                     let p = dib.pipeline;
                     d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
                     d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, sets, &[]);
+                    if p.empuje {
+                        let mut pc = [0u32; 32];
+                        for (k, base) in [(0usize, 0usize), (1, 16)] {
+                            for (j, &x) in dib.deltas[k].iter().take(16).enumerate() {
+                                pc[base + j] = x;
+                            }
+                        }
+                        let bytes: Vec<u8> = pc.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &bytes);
+                    }
                     let [x, y, w, h, zn, zf] = dib.viewport;
                     // Y de Metal hacia arriba: viewport con altura negativa
                     d.cmd_set_viewport(cb, 0, &[vk::Viewport { x, y: y + h, width: w, height: -h, min_depth: zn, max_depth: zf }]);

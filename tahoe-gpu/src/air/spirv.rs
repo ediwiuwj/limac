@@ -34,6 +34,17 @@ pub const BIND_TEXTURA_ESCRITURA: u32 = 160;
 pub const BIND_SAMPLER: u32 = 192;
 pub const BIND_SAMPLER_FIJO: u32 = 208;
 
+/// Push constants de los desplazamientos de buffer sin alinear (`Opciones::desplazamientos`): dónde empieza, en
+/// bytes, el arreglo de desplazamientos de cada etapa y cuántos caben. Un kernel lleva antes el tamaño de la rejilla
+/// (16 bytes); vertex y fragment comparten el rango de 128 bytes que garantiza Vulkan.
+pub fn pc_desplazamientos(etapa: Etapa) -> (u32, usize) {
+    match etapa {
+        Etapa::Kernel => (16, 28),
+        Etapa::Vertex => (0, 16),
+        Etapa::Fragment => (64, 16),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Recurso {
     /// Buffer de Metal (StorageBuffer de palabras); `escritura` si el shader escribe en él.
@@ -68,6 +79,9 @@ pub struct Traduccion {
     pub maquina_de_estados: bool,
     /// Usa operaciones de subgrupo (SIMD-group de Metal): el pipeline pide subgrupos de 32 como en Apple.
     pub subgrupos: bool,
+    /// Con `Opciones::desplazamientos`: el índice de buffer de Metal de cada posición del arreglo de desplazamientos
+    /// de las push constants (ver `pc_desplazamientos`). Vacío sin la opción.
+    pub desplazamientos: Vec<u32>,
 }
 
 #[derive(Default, Clone)]
@@ -79,6 +93,11 @@ pub struct Opciones {
     /// Descriptor set de los recursos (en un pipeline de render, uno por etapa: en Metal el buffer 0 del vertex shader
     /// y el del fragment shader son distintos).
     pub set: u32,
+    /// Desplazamientos de buffer sin alinear (setBuffer:offset: con un desplazamiento que no es múltiplo de
+    /// minStorageBufferOffsetAlignment): cada buffer se enlaza desde el múltiplo anterior y el resto (en bytes,
+    /// múltiplo de 4) llega en las push constants y se suma a cada acceso. Es una variante del shader que solo se pide
+    /// cuando hace falta.
+    pub desplazamientos: bool,
 }
 
 // ---------------------------------------------------------------- valores traducidos
@@ -185,6 +204,12 @@ struct Tr<'a> {
     /// Tipo de muestra de cada textura (0 real, 1 sin signo, 2 con signo), del tipo de su argumento.
     tipos_textura: HashMap<u32, u8>,
     wg_args: HashMap<u32, Word>,
+    /// Bloque de push constants (rejilla de un kernel y desplazamientos de buffer), creado al primer uso.
+    empuje: Option<Word>,
+    /// Buffers de Metal con desplazamiento dinámico, por posición en las push constants.
+    ranuras: Vec<u32>,
+    /// Desplazamiento en palabras de cada buffer (leído en el bloque de entrada).
+    deltas: HashMap<u32, Word>,
 }
 
 fn espacio(m: &Module, t: TypeId) -> Option<u32> {
@@ -504,13 +529,18 @@ impl<'a> Tr<'a> {
     /// Puntero a la palabra que contiene el byte `o`.
     fn palabra(&mut self, b: Base, o: Off) -> Res<(Word, StorageClass)> {
         let (var, sc) = self.var_base(b)?;
-        let idx = match o {
+        let mut idx = match o {
             Off::C(c) => self.cu((c >> 2) as u32),
             Off::Id(id) => {
                 let dos = self.cu(2);
                 self.b.shift_right_logical(self.t_u32, None, id, dos).unwrap()
             }
         };
+        if let Base::Buf(i) = b {
+            if let Some(&d) = self.deltas.get(&i) {
+                idx = self.b.i_add(self.t_u32, None, idx, d).unwrap();
+            }
+        }
         let pt = self.ptr_t(sc, self.t_u32);
         let p = if sc == StorageClass::StorageBuffer {
             let cero = self.cu(0);

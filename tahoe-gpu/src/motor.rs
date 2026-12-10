@@ -410,7 +410,9 @@ impl Motor {
         unsafe {
             let set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None).map_err(err("dsl"))?;
             let sls = [set_layout];
-            let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(16)];
+            // rejilla (16 bytes) y, en la variante con desplazamientos de buffer, sus 28 ranuras
+            let tam_pc = if t.desplazamientos.is_empty() { 16 } else { 128 };
+            let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(tam_pc)];
             let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pc), None).map_err(err("pl"))?;
             let sm = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&t.spirv), None).map_err(err("vkCreateShaderModule"))?;
             let mapas: Vec<vk::SpecializationMapEntry> = (0..3).map(|k| vk::SpecializationMapEntry::default().constant_id(k).offset(k * 4).size(4)).collect();
@@ -431,7 +433,8 @@ impl Motor {
     }
 
     /// Despacha `grid` hilos (como dispatchThreads de Metal; los grupos de los bordes se recortan en el shader).
-    pub fn despachar(&self, p: &PipelineComputo, recursos: &HashMap<u32, Enlazado>, grid: [u32; 3], grupo: [u32; 3]) -> Res<()> {
+    /// `deltas`: los desplazamientos de buffer de la variante con desplazamientos (vacío en la normal).
+    pub fn despachar(&self, p: &PipelineComputo, recursos: &HashMap<u32, Enlazado>, grid: [u32; 3], grupo: [u32; 3], deltas: &[u32]) -> Res<()> {
         let d = &self.gpu.device;
         // SAFETY: objetos de este dispositivo; los recursos viven durante la llamada (se espera al final).
         unsafe {
@@ -463,7 +466,7 @@ impl Motor {
             }
             d.update_descriptor_sets(&writes, &[]);
             let grupos = [grid[0].div_ceil(grupo[0]), grid[1].div_ceil(grupo[1]), grid[2].div_ceil(grupo[2])];
-            let pc: Vec<u8> = grid.iter().chain(&[0u32]).flat_map(|x| x.to_le_bytes()).collect();
+            let pc: Vec<u8> = grid.iter().chain(&[0u32]).chain(deltas).flat_map(|x| x.to_le_bytes()).collect();
             let r = self.una_vez(|d, cb| {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[set], &[]);

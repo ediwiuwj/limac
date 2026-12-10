@@ -39,12 +39,29 @@ pub fn probar(a: Vec<String>) -> Res<()> {
     let ancho: u32 = a.get(2).and_then(|x| x.parse().ok()).unwrap_or(64);
     let alto: u32 = a.get(3).and_then(|x| x.parse().ok()).unwrap_or(64);
     let d = std::fs::read(&ruta).map_err(|e| format!("{ruta}: {e}"))?;
-    let b = metallib::Biblioteca::leer(&d)?;
-    let f = b.funciones.iter().find(|f| f.nombre == nombre).ok_or("no está esa función")?;
-    let m = air::ir::leer(b.bitcode(f)?)?;
+    let m = if d.starts_with(&[0xde, 0xc0, 0x17, 0x0b]) || d.starts_with(b"BC") {
+        // bitcode suelto (p. ej. un .ll de prueba pasado por llvm-as)
+        air::ir::leer(&d)?
+    } else {
+        let b = metallib::Biblioteca::leer(&d)?;
+        let f = b.funciones.iter().find(|f| f.nombre == nombre).ok_or("no está esa función")?;
+        air::ir::leer(b.bitcode(f)?)?
+    };
     let e: Entrada = air::entradas(&m).into_iter().next().ok_or("sin punto de entrada")?;
-    let t = spirv::traducir(&m, &e, &Default::default())?;
+    // TAHOE_GPU_DESPLAZAR=n (múltiplo de 4): cada buffer se enlaza n bytes dentro de su memoria, sin alinear, con la
+    // variante que suma el resto desde push constants (como setBuffer:offset: con un desplazamiento cualquiera)
+    let desplazar: u64 = std::env::var("TAHOE_GPU_DESPLAZAR").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+    if desplazar % 4 != 0 {
+        return Err("TAHOE_GPU_DESPLAZAR tiene que ser múltiplo de 4".into());
+    }
+    let t = spirv::traducir(&m, &e, &spirv::Opciones { desplazamientos: desplazar > 0, ..Default::default() })?;
     let motor = Motor::new()?;
+    let alin = motor.alineacion_buffer();
+    let base = desplazar - desplazar % alin;
+    if desplazar > 0 {
+        println!("desplazamiento {desplazar}: enlazado en {base}, el shader suma {} (ranuras {:?})", desplazar % alin, t.desplazamientos);
+    }
+    let desp = desplazar as usize;
     println!("{nombre}: {} palabras de SPIR-V, enlaces: {:?}", t.spirv.len(), t.enlaces.iter().map(|x| x.binding).collect::<Vec<_>>());
 
     // recursos: buffers con un patrón; texturas de entrada 512×512 y de salida ancho×alto (RGBA32F)
@@ -56,7 +73,7 @@ pub fn probar(a: Vec<String>) -> Res<()> {
     for en in &t.enlaces {
         match &en.recurso {
             Recurso::Buffer { indice, .. } => {
-                let buf = motor.buffer(BUF)?;
+                let buf = motor.buffer(BUF + desp)?;
                 for (k, w) in buf.bytes().chunks_mut(4).enumerate() {
                     w.copy_from_slice(&((k % 97) as f32 * 0.25).to_le_bytes());
                 }
@@ -99,10 +116,11 @@ pub fn probar(a: Vec<String>) -> Res<()> {
         }
     }
     // copias para la CPU (antes de que la GPU escriba)
-    let mut mem_cpu: HashMap<u32, Vec<u8>> = buffers.iter().map(|(&k, b)| (k, b.bytes().to_vec())).collect();
+    let mut mem_cpu: HashMap<u32, Vec<u8>> = buffers.iter().map(|(&k, b)| (k, b.bytes()[desp..desp + BUF].to_vec())).collect();
     let mut rec: HashMap<u32, Enlazado> = HashMap::new();
     for en in &t.enlaces {
         let x = match &en.recurso {
+            Recurso::Buffer { indice, .. } if desplazar > 0 => Enlazado::BufferDesde(&buffers[indice], base),
             Recurso::Buffer { indice, .. } => Enlazado::Buffer(&buffers[indice]),
             Recurso::Textura { indice, .. } | Recurso::TexturaEscritura { indice, .. } => Enlazado::Textura(&texturas[indice]),
             _ => Enlazado::Sampler(samplers[&en.binding]),
@@ -140,7 +158,8 @@ pub fn probar(a: Vec<String>) -> Res<()> {
         return Ok(());
     }
     let t0 = std::time::Instant::now();
-    motor.despachar(&p, &rec, [rejilla[0], rejilla[1], 1], grupo)?;
+    let deltas: Vec<u32> = t.desplazamientos.iter().map(|_| (desplazar % alin) as u32).collect();
+    motor.despachar(&p, &rec, [rejilla[0], rejilla[1], 1], grupo, &deltas)?;
     println!("GPU: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
     if !comparar_cpu {
         println!("GPU sin errores (sin referencia de la CPU)");
@@ -175,7 +194,7 @@ pub fn probar(a: Vec<String>) -> Res<()> {
             Recurso::Buffer { indice, escritura: true } => {
                 let pos = orden_buf.iter().position(|b| b == indice).unwrap();
                 let cpu = &memoria.externas[pos];
-                let gpu = buffers[indice].bytes();
+                let gpu = &buffers[indice].bytes()[desp..];
                 let mut mal = 0;
                 for k in (0..BUF).step_by(4) {
                     let (g, r) = (f32::from_le_bytes(gpu[k..k + 4].try_into().unwrap()), f32::from_le_bytes(cpu[k..k + 4].try_into().unwrap()));

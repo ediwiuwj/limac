@@ -55,6 +55,34 @@ struct Pipeline {
     traduccion: spirv::Traduccion,
     /// uno por tamaño de grupo (constantes de especialización 0-2)
     por_grupo: HashMap<[u32; 3], PipelineComputo>,
+    /// la variante que lee los buffers desde un desplazamiento sin alinear (None si no se pudo traducir)
+    desplazada: Option<spirv::Traduccion>,
+    por_grupo_d: HashMap<[u32; 3], PipelineComputo>,
+}
+
+/// Lo que cada ranura de push constant suma a su buffer: el resto del desplazamiento que no se pudo enlazar
+/// por estar sin alinear (`alin`). Las ranuras son los índices de Metal de `t.desplazamientos`.
+fn deltas(t: &spirv::Traduccion, en: &Enlaces, alin: u64) -> Res<Vec<u32>> {
+    t.desplazamientos
+        .iter()
+        .map(|i| match en.buffers.get(i) {
+            Some(Origen::Buffer(_, off)) if off % alin != 0 => {
+                if off % 4 != 0 {
+                    return Err(format!("desplazamiento {off} del buffer {i} no es múltiplo de 4"));
+                }
+                Ok((off % alin) as u32)
+            }
+            _ => Ok(0),
+        })
+        .collect()
+}
+
+/// ¿Algún buffer que lee el shader está enlazado en un desplazamiento sin alinear?
+fn sin_alinear(t: &spirv::Traduccion, en: &Enlaces, alin: u64) -> bool {
+    t.enlaces.iter().any(|e| match &e.recurso {
+        spirv::Recurso::Buffer { indice, .. } => matches!(en.buffers.get(indice), Some(Origen::Buffer(_, off)) if off % alin != 0),
+        _ => false,
+    })
 }
 
 /// Textura de Metal: imagen de Vulkan y, si es sobre una IOSurface, su memoria compartida (que se copia a la imagen antes
@@ -72,6 +100,9 @@ struct Render {
     enlaces_vertices: Vec<EnlaceVertices>,
     colores: Vec<(vk::Format, Mezcla)>,
     por_topologia: HashMap<i32, PipelineRender>,
+    /// las dos etapas con desplazamientos de buffer sin alinear (None si no se pudieron traducir)
+    desplazada: Option<(spirv::Traduccion, Option<spirv::Traduccion>)>,
+    por_topologia_d: HashMap<i32, PipelineRender>,
 }
 
 struct Cliente {
@@ -242,7 +273,7 @@ impl Cliente {
                     clase::PIPELINE_RENDER => {
                         if let Some(r) = self.renders.remove(&id) {
                             let m = self.motor.lock().unwrap();
-                            for (_, p) in r.por_topologia {
+                            for (_, p) in r.por_topologia.into_iter().chain(r.por_topologia_d) {
                                 p.destruir(&m);
                             }
                         }
@@ -267,10 +298,11 @@ impl Cliente {
                 let m = air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)?;
                 let ent = air::entradas(&m).into_iter().next().ok_or_else(|| io("sin punto de entrada".into()))?;
                 let t = spirv::traducir(&m, &ent, &Default::default()).map_err(|er| io(format!("{func}: {er}")))?;
+                let desplazada = spirv::traducir(&m, &ent, &spirv::Opciones { desplazamientos: true, ..Default::default() }).ok();
                 let mm = self.motor.lock().unwrap();
                 e.u32(32).u32(mm.gpu.props.limits.max_compute_work_group_invocations.min(1024)).u32(0);
                 drop(mm);
-                self.pipelines.insert(id, Pipeline { traduccion: t, por_grupo: HashMap::new() });
+                self.pipelines.insert(id, Pipeline { traduccion: t, por_grupo: HashMap::new(), desplazada, por_grupo_d: HashMap::new() });
             }
             tipo::COMANDOS => {
                 let ordenes = l.bytes()?.to_vec();
@@ -370,7 +402,7 @@ impl Cliente {
                     let m = air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)?;
                     let ent = air::entradas(&m).into_iter().next().ok_or_else(|| io("sin punto de entrada".into()))?;
                     // las constantes por nombre, a su índice en esta función
-                    let mut op2 = spirv::Opciones { constantes: op.constantes.clone(), varyings: op.varyings.clone(), set: op.set };
+                    let mut op2 = spirv::Opciones { constantes: op.constantes.clone(), varyings: op.varyings.clone(), set: op.set, desplazamientos: op.desplazamientos };
                     for fc in air::fc::constantes(&m) {
                         if let Some((_, v)) = por_nombre.iter().find(|(n, _)| *n == fc.nombre) {
                             op2.constantes.insert(fc.indice, v.clone());
@@ -380,14 +412,23 @@ impl Cliente {
                 };
                 let (cv, nv) = cv;
                 let (cf, nf) = cf;
-                let v = traducir(bv, &fv, &spirv::Opciones { constantes: cv, set: 0, ..Default::default() }, &nv)?;
-                let f = if bf != 0 {
-                    let varyings: HashMap<String, u32> = v.varyings.iter().cloned().collect();
-                    Some(traducir(bf, &ff, &spirv::Opciones { constantes: cf, varyings, set: 1 }, &nf)?)
-                } else {
-                    None
-                };
-                self.renders.insert(id, Render { v, f, atributos, enlaces_vertices, colores, por_topologia: HashMap::new() });
+                let mut variantes = Vec::new();
+                for desplazamientos in [false, true] {
+                    let par = (|| -> std::io::Result<_> {
+                        let v = traducir(bv, &fv, &spirv::Opciones { constantes: cv.clone(), set: 0, desplazamientos, ..Default::default() }, &nv)?;
+                        let f = if bf != 0 {
+                            let varyings: HashMap<String, u32> = v.varyings.iter().cloned().collect();
+                            Some(traducir(bf, &ff, &spirv::Opciones { constantes: cf.clone(), varyings, set: 1, desplazamientos }, &nf)?)
+                        } else {
+                            None
+                        };
+                        Ok((v, f))
+                    })();
+                    variantes.push(par);
+                }
+                let desplazada = variantes.pop().and_then(|x| x.ok());
+                let (v, f) = variantes.pop().unwrap()?;
+                self.renders.insert(id, Render { v, f, atributos, enlaces_vertices, colores, por_topologia: HashMap::new(), desplazada, por_topologia_d: HashMap::new() });
             }
             otro => return Err(io(format!("mensaje {otro} desconocido"))),
         }
@@ -462,7 +503,7 @@ impl Cliente {
             unsafe { m.gpu.device.destroy_sampler(s, None) };
         }
         for (_, r) in self.renders.drain() {
-            for (_, p) in r.por_topologia {
+            for (_, p) in r.por_topologia.into_iter().chain(r.por_topologia_d) {
                 p.destruir(&m);
             }
         }
@@ -490,9 +531,6 @@ impl Cliente {
                     orden::BUFFER | orden::BUFFER_ETAPA => {
                         let k = if op == orden::BUFFER { 2 } else { etapa_de(&mut l)? };
                         let (i, b, off) = (l.u32().map_err(e)?, l.u32().map_err(e)?, l.u64().map_err(e)?);
-                        if off % alin != 0 && k == 2 {
-                            return Err(format!("desplazamiento {off} del buffer {i} sin alinear a {alin} (aún sin soporte)"));
-                        }
                         enl[k].buffers.insert(i, Origen::Buffer(b, off));
                     }
                     orden::BYTES | orden::BYTES_ETAPA => {
@@ -525,7 +563,14 @@ impl Cliente {
                         let rejilla = if op == orden::GRUPOS { [v[0] * grupo[0], v[1] * grupo[1], v[2] * grupo[2]] } else { [v[0], v[1], v[2]] };
                         let id = pipeline.ok_or("despacho sin pipeline")?;
                         let p = self.pipelines.get_mut(&id).ok_or_else(|| format!("pipeline {id} desconocido"))?;
-                        if !p.por_grupo.contains_key(&grupo) {
+                        let desplazar = sin_alinear(&p.traduccion, &enl[2], alin);
+                        if desplazar {
+                            let t = p.desplazada.as_ref().ok_or_else(|| format!("pipeline {id}: buffers sin alinear y sin variante con desplazamientos"))?;
+                            if !p.por_grupo_d.contains_key(&grupo) {
+                                let pc = m.pipeline_computo(t, grupo)?;
+                                p.por_grupo_d.insert(grupo, pc);
+                            }
+                        } else if !p.por_grupo.contains_key(&grupo) {
                             let pc = m.pipeline_computo(&p.traduccion, grupo)?;
                             p.por_grupo.insert(grupo, pc);
                         }
@@ -535,8 +580,14 @@ impl Cliente {
                                 Self::sincronizar(&m, tx, true)?;
                             }
                         }
-                        let rec = self.recursos(&p.traduccion, &enl[2], &temporales, &m)?;
-                        m.despachar(&p.por_grupo[&grupo], &rec, rejilla, grupo)?;
+                        if desplazar {
+                            let t = p.desplazada.as_ref().unwrap();
+                            let rec = self.recursos(t, &enl[2], &temporales, &m, true)?;
+                            m.despachar(&p.por_grupo_d[&grupo], &rec, rejilla, grupo, &deltas(t, &enl[2], alin)?)?;
+                        } else {
+                            let rec = self.recursos(&p.traduccion, &enl[2], &temporales, &m, false)?;
+                            m.despachar(&p.por_grupo[&grupo], &rec, rejilla, grupo, &[])?;
+                        }
                         for en in &p.traduccion.enlaces {
                             if let spirv::Recurso::TexturaEscritura { indice, .. } = en.recurso {
                                 if let Some(tx) = enl[2].texturas.get(&indice).and_then(|t| self.texturas.get(t)) {
@@ -643,8 +694,10 @@ impl Cliente {
         r
     }
 
-    /// Enlaces de un shader traducido con lo que haya puesto el encoder.
-    fn recursos<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], m: &Motor) -> Res<HashMap<u32, Enlazado<'a>>> {
+    /// Enlaces de un shader traducido con lo que haya puesto el encoder. Con `desplazar` (la variante con
+    /// desplazamientos) los buffers sin alinear se enlazan en el desplazamiento alineado hacia abajo y el
+    /// resto lo suma el shader desde sus push constants (ver `deltas`).
+    fn recursos<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], m: &Motor, desplazar: bool) -> Res<HashMap<u32, Enlazado<'a>>> {
         let mut rec: HashMap<u32, Enlazado> = HashMap::new();
         for e in &t.enlaces {
             let x = match &e.recurso {
@@ -652,10 +705,13 @@ impl Cliente {
                     Some(Origen::Temporal(k)) => Enlazado::Buffer(&temporales[*k]),
                     Some(Origen::Buffer(b, off)) => {
                         let bc = self.buffers.get(b).and_then(|x| x.buf.as_ref()).ok_or_else(|| format!("buffer {b} desconocido"))?;
-                        if off % m.alineacion_buffer() == 0 {
+                        let alin = m.alineacion_buffer();
+                        if off % alin == 0 {
                             Enlazado::BufferDesde(bc, *off)
+                        } else if desplazar && t.desplazamientos.contains(indice) {
+                            Enlazado::BufferDesde(bc, off - off % alin)
                         } else {
-                            return Err(format!("desplazamiento {off} del buffer {indice} sin alinear (aún sin soporte)"));
+                            return Err(format!("desplazamiento {off} del buffer {indice} sin alinear a {alin}"));
                         }
                     }
                     None => return Err(format!("falta el buffer {indice}")),
@@ -677,14 +733,24 @@ impl Cliente {
 
     /// Un pase de render: pipelines por topología, IOSurfaces al día, dibujos y vuelta de los attachments a sus IOSurfaces.
     fn pase(&mut self, m: &Motor, colores: &[(u32, u32, u32, Carga, bool)], dibujos: &[DibujoDesc], temporales: &[Buffer]) -> Res<()> {
-        // pipelines (fase mutable)
+        // pipelines (fase mutable); la variante con desplazamientos si algún buffer está sin alinear
+        let alin = m.alineacion_buffer();
+        let mut desplazar = Vec::with_capacity(dibujos.len());
         for d in dibujos {
             let id = d.est.pipeline.ok_or("dibujo sin pipeline de render")?;
             let topo = formatos::topologia(d.prim);
             let r = self.renders.get_mut(&id).ok_or_else(|| format!("pipeline de render {id} desconocido"))?;
-            if !r.por_topologia.contains_key(&topo.as_raw()) {
-                let p = m.pipeline_render(&DescRender { vertex: &r.v, fragment: r.f.as_ref(), atributos: r.atributos.clone(), enlaces_vertices: r.enlaces_vertices.clone(), colores: r.colores.clone(), topologia: topo })?;
-                r.por_topologia.insert(topo.as_raw(), p);
+            let des = sin_alinear(&r.v, &d.enl[0], alin) || r.f.as_ref().is_some_and(|f| sin_alinear(f, &d.enl[1], alin));
+            desplazar.push(des);
+            let (v, f, cache) = if des {
+                let (v, f) = r.desplazada.as_ref().ok_or_else(|| format!("pipeline de render {id}: buffers sin alinear y sin variante con desplazamientos"))?;
+                (v, f.as_ref(), &mut r.por_topologia_d)
+            } else {
+                (&r.v, r.f.as_ref(), &mut r.por_topologia)
+            };
+            if !cache.contains_key(&topo.as_raw()) {
+                let p = m.pipeline_render(&DescRender { vertex: v, fragment: f, atributos: r.atributos.clone(), enlaces_vertices: r.enlaces_vertices.clone(), colores: r.colores.clone(), topologia: topo })?;
+                cache.insert(topo.as_raw(), p);
             }
         }
         // IOSurfaces → imágenes (attachments que se cargan y texturas que se leen)
@@ -712,14 +778,19 @@ impl Cliente {
             .collect::<Res<_>>()?;
         let (w, h) = cps.first().map(|c| ((c.textura.ancho >> c.nivel).max(1), (c.textura.alto >> c.nivel).max(1))).unwrap_or((1, 1));
         let mut ds = Vec::new();
-        for d in dibujos {
+        for (d, &des) in dibujos.iter().zip(&desplazar) {
             let r = &self.renders[&d.est.pipeline.unwrap()];
-            let p = &r.por_topologia[&formatos::topologia(d.prim).as_raw()];
-            let rv = self.recursos(&r.v, &d.enl[0], temporales, m)?;
-            let rf = match &r.f {
-                Some(f) => self.recursos(f, &d.enl[1], temporales, m)?,
+            let topo = formatos::topologia(d.prim).as_raw();
+            let (v, f, p) = match (&r.desplazada, des) {
+                (Some((v, f)), true) => (v, f.as_ref(), &r.por_topologia_d[&topo]),
+                _ => (&r.v, r.f.as_ref(), &r.por_topologia[&topo]),
+            };
+            let rv = self.recursos(v, &d.enl[0], temporales, m, des)?;
+            let rf = match f {
+                Some(f) => self.recursos(f, &d.enl[1], temporales, m, des)?,
                 None => HashMap::new(),
             };
+            let deltas = if des { [deltas(v, &d.enl[0], alin)?, f.map(|f| deltas(f, &d.enl[1], alin)).transpose()?.unwrap_or_default()] } else { Default::default() };
             let mut vertices = Vec::new();
             for ev in &r.enlaces_vertices {
                 match d.enl[0].buffers.get(&ev.buffer) {
@@ -747,6 +818,7 @@ impl Cliente {
                 tijera: d.est.tijera,
                 cull: d.est.cull,
                 horario: d.est.horario,
+                deltas,
             });
         }
         m.pase_render(&cps, &ds)?;

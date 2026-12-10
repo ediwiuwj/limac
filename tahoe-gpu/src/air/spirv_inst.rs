@@ -89,7 +89,25 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
         t_bloque: None,
         tipos_textura: HashMap::new(),
         wg_args: HashMap::new(),
+        empuje: None,
+        ranuras: Vec::new(),
+        deltas: HashMap::new(),
     };
+    if op.desplazamientos {
+        let mut r: Vec<u32> = e
+            .argumentos
+            .iter()
+            .filter(|d| matches!(d.clase.as_str(), "air.buffer" | "air.indirect_buffer") && d.int_tras("air.address_space") != Some(3))
+            .map(|d| d.int_tras("air.location_index").unwrap_or(0) as u32)
+            .collect();
+        r.sort();
+        r.dedup();
+        let (_, max) = pc_desplazamientos(e.etapa);
+        if r.len() > max {
+            return Err(format!("{} buffers con desplazamiento dinámico (caben {max})", r.len()));
+        }
+        t.ranuras = r;
+    }
     t.emitir()?;
     // recursos usados
     let mut enlaces = std::mem::take(&mut t.enlaces);
@@ -122,8 +140,9 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
     let colores = t.colores.clone();
     let varyings = t.varyings_out.clone();
     let atributos = t.atributos.clone();
+    let desplazamientos = t.ranuras.clone();
     let spirv = t.b.module().assemble();
-    Ok(Traduccion { spirv, etapa: e.etapa, enlaces, varyings, atributos, colores, bloques: reach, maquina_de_estados: reach > 1 && !estructurado, subgrupos: t.usa_subgrupos })
+    Ok(Traduccion { spirv, etapa: e.etapa, enlaces, varyings, atributos, colores, bloques: reach, maquina_de_estados: reach > 1 && !estructurado, subgrupos: t.usa_subgrupos, desplazamientos })
 }
 
 fn nombre_air<'a>(m: &'a Module, f: &Function, callee: ValueId) -> &'a str {
@@ -368,7 +387,12 @@ impl Tr<'_> {
             let tv = match d.clase.as_str() {
                 "air.buffer" | "air.indirect_buffer" => {
                     let i = d.int_tras("air.location_index").unwrap_or(0) as u32;
-                    if d.int_tras("air.address_space") == Some(3) { TV::Ptr(Base::WgArg(i), Off::C(0)) } else { TV::Ptr(Base::Buf(i), Off::C(0)) }
+                    if d.int_tras("air.address_space") == Some(3) {
+                        TV::Ptr(Base::WgArg(i), Off::C(0))
+                    } else {
+                        self.cargar_delta(i);
+                        TV::Ptr(Base::Buf(i), Off::C(0))
+                    }
                 }
                 "air.texture" => {
                     let i = d.int_tras("air.location_index").unwrap_or(0) as u32;
@@ -575,18 +599,65 @@ impl Tr<'_> {
             return Err("tamaño de rejilla fuera de un kernel".into());
         }
         let v3 = self.vec_t(self.t_u32, 3);
-        let st = self.b.type_struct([v3]);
-        self.b.decorate(st, Decoration::Block, []);
-        self.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
-        let pt = self.ptr_t(StorageClass::PushConstant, st);
-        let var = self.var_global(pt, StorageClass::PushConstant, None);
-        self.interfaz.push(var);
+        let var = self.empuje();
         let pv = self.ptr_t(StorageClass::PushConstant, v3);
         let cero = self.cu(0);
         let p = self.b.access_chain(pv, None, var, [cero]).unwrap();
         let g = self.b.load(v3, None, p, None, []).unwrap();
         self.grid = Some(g);
         Ok(g)
+    }
+
+    /// El bloque de push constants del shader (uno por punto de entrada): en un kernel, la rejilla (uvec3 en 0) y, con
+    /// desplazamientos, el arreglo de desplazamientos de buffer (`pc_desplazamientos`).
+    fn empuje(&mut self) -> Word {
+        if let Some(v) = self.empuje {
+            return v;
+        }
+        let mut miembros = Vec::new();
+        let mut offsets = Vec::new();
+        if self.ent.etapa == Etapa::Kernel {
+            miembros.push(self.vec_t(self.t_u32, 3));
+            offsets.push(0);
+        }
+        if !self.ranuras.is_empty() {
+            let n = self.cu(self.ranuras.len() as u32);
+            // arreglo propio de las push constants (lleva ArrayStride): se declara aparte, sin reutilizar el tipo de los
+            // arreglos de la memoria privada (los tipos compuestos pueden repetirse en SPIR-V)
+            let at = self.b.id();
+            let inst = rspirv::dr::Instruction::new(spirv::Op::TypeArray, None, Some(at), vec![Operand::IdRef(self.t_u32), Operand::IdRef(n)]);
+            self.b.module_mut().types_global_values.push(inst);
+            self.b.decorate(at, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+            miembros.push(at);
+            offsets.push(pc_desplazamientos(self.ent.etapa).0);
+        }
+        let st = self.b.type_struct(miembros);
+        self.b.decorate(st, Decoration::Block, []);
+        for (k, o) in offsets.into_iter().enumerate() {
+            self.b.member_decorate(st, k as u32, Decoration::Offset, [Operand::LiteralBit32(o)]);
+        }
+        let pt = self.ptr_t(StorageClass::PushConstant, st);
+        let var = self.var_global(pt, StorageClass::PushConstant, None);
+        self.interfaz.push(var);
+        self.empuje = Some(var);
+        var
+    }
+
+    /// Lee (en el bloque de entrada) el desplazamiento en palabras del buffer `i`, si tiene ranura.
+    fn cargar_delta(&mut self, i: u32) {
+        let Some(k) = self.ranuras.iter().position(|&x| x == i) else { return };
+        if self.deltas.contains_key(&i) {
+            return;
+        }
+        let var = self.empuje();
+        let miembro = self.cu(if self.ent.etapa == Etapa::Kernel { 1 } else { 0 });
+        let kk = self.cu(k as u32);
+        let pu = self.ptr_t(StorageClass::PushConstant, self.t_u32);
+        let p = self.b.access_chain(pu, None, var, [miembro, kk]).unwrap();
+        let bytes = self.b.load(self.t_u32, None, p, None, []).unwrap();
+        let dos = self.cu(2);
+        let palabras = self.b.shift_right_logical(self.t_u32, None, bytes, dos).unwrap();
+        self.deltas.insert(i, palabras);
     }
 
     /// En un kernel: los hilos fuera de la rejilla de Metal (dispatchThreads con grupos que no la dividen) salen ya.

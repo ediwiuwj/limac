@@ -135,13 +135,28 @@ fn traducir(a: Vec<String>) -> vk::Res<()> {
     let solo = a.get(1).filter(|x| *x != "-");
     let carpeta = a.get(2);
     let d = std::fs::read(ruta).map_err(|e| format!("{ruta}: {e}"))?;
+    // TAHOE_DESPLAZAMIENTOS=1: la variante que lee los buffers desde desplazamientos sin alinear
+    let op = air::spirv::Opciones { desplazamientos: std::env::var_os("TAHOE_DESPLAZAMIENTOS").is_some(), ..Default::default() };
+    if d.starts_with(&[0xde, 0xc0, 0x17, 0x0b]) || d.starts_with(b"BC") {
+        // bitcode suelto: una función, a la carpeta si se da
+        let m = air::ir::leer(&d)?;
+        let e = air::entradas(&m).into_iter().next().ok_or("sin punto de entrada")?;
+        let t = air::spirv::traducir(&m, &e, &op)?;
+        let nombre = &m.functions[e.funcion].name;
+        println!("{nombre} ({:?}): {} palabras, desplazamientos {:?}", t.etapa, t.spirv.len(), t.desplazamientos);
+        if let Some(c) = carpeta {
+            let bytes: Vec<u8> = t.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(format!("{c}/{nombre}.spv"), bytes).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
     let b = metallib::Biblioteca::leer(&d)?;
     let (mut bien, mut mal, mut maquinas) = (0, 0, 0usize);
     let mut errores: std::collections::BTreeMap<String, usize> = Default::default();
     for f in b.funciones.iter().filter(|f| solo.is_none_or(|n| *n == f.nombre)) {
         let r = air::ir::leer(b.bitcode(f)?).and_then(|m| {
             let e = air::entradas(&m).into_iter().next().ok_or("sin punto de entrada")?;
-            air::spirv::traducir(&m, &e, &Default::default())
+            air::spirv::traducir(&m, &e, &op)
         });
         match r {
             Ok(t) => {
