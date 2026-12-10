@@ -29,7 +29,7 @@ pub const PROC_PIDLISTFILEPORTS: i32 = 14;
 pub const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17;
 pub const PROC_PIDT_BSDINFOWITHUNIQID: i32 = 18;
 pub const PROC_PIDREGIONPATHINFO2: i32 = 22;
-pub const PROC_PIDREGIONPATHINFO3: i32 = 25;
+pub const PROC_PIDREGIONPATHINFO3: i32 = 23;
 
 // Flavors de `PROC_INFO_CALL_PIDFDINFO`
 pub const PROC_PIDFDVNODEINFO: i32 = 1;
@@ -1309,6 +1309,14 @@ pub fn buscar_socket_unix(tabla: &[u8], inodo_objetivo: u64) -> Option<UnixSockE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flavors_de_region_como_xnu() {
+        // bsd/sys/proc_info_private.h de xnu-12377: REGIONPATHINFO2 22, REGIONPATHINFO3 23;
+        // el 25 es PROC_PIDEXITREASONBASICINFO, que no debe tratarse como región.
+        assert_eq!(PROC_PIDREGIONPATHINFO2, 22);
+        assert_eq!(PROC_PIDREGIONPATHINFO3, 23);
+    }
 
     #[test]
     fn tamanos_abi_coinciden_con_lsof_macos_26() {

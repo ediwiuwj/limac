@@ -570,7 +570,7 @@ fn handle_threadpathinfo(pid: c_int, tid: u64, buf: u64, bufsz: usize) -> c_long
     }
 }
 
-/// Resuelve `PROC_PIDREGIONPATHINFO` (8), `PROC_PIDREGIONPATHINFO2` (22) y `PROC_PIDREGIONPATHINFO3` (25).
+/// Resuelve `PROC_PIDREGIONPATHINFO` (8), `PROC_PIDREGIONPATHINFO2` (22) y `PROC_PIDREGIONPATHINFO3` (23).
 fn handle_regionpathinfo(pid: c_int, flavor: c_int, after_addr: u64, buf: u64, bufsz: usize) -> c_long {
     if bufsz < SZ_PROC_REGIONWITHPATHINFO {
         return -D_EINVAL;
