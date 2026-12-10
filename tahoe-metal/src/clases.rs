@@ -259,9 +259,6 @@ pub(crate) extern "C-unwind" fn poner_etiqueta<T: ConEtiqueta + Any>(this: Id, _
 pub(crate) extern "C-unwind" fn nada(_this: Id, _cmd: Sel) {}
 pub(crate) extern "C-unwind" fn nada1(_this: Id, _cmd: Sel, _a: Id) {}
 pub(crate) extern "C-unwind" fn nada_u(_this: Id, _cmd: Sel, _x: u64) {}
-pub(crate) extern "C-unwind" fn nulo(_this: Id, _cmd: Sel) -> Id {
-    std::ptr::null_mut()
-}
 
 // ------------------------------------------------------------------ cola
 
@@ -269,17 +266,22 @@ pub struct Cola {
     prio: u64,
     bg_prio: u64,
     etiqueta: Id,
+    /// addResidencySet(s): (retenidos)
+    pub(crate) conjuntos: Vec<Id>,
 }
 etiqueta_de!(Cola);
 
 impl Drop for Cola {
     fn drop(&mut self) {
+        for o in self.conjuntos.drain(..) {
+            soltar(o);
+        }
         soltar(self.etiqueta);
     }
 }
 
 pub fn nueva_cola() -> Id {
-    crear(&clases().cola, Cola { prio: 2, bg_prio: 2, etiqueta: std::ptr::null_mut() })
+    crear(&clases().cola, Cola { prio: 2, bg_prio: 2, etiqueta: std::ptr::null_mut(), conjuntos: Vec::new() })
 }
 
 extern "C-unwind" fn cola_get_prio(this: Id, _cmd: Sel) -> u64 {
@@ -314,7 +316,7 @@ extern "C-unwind" fn cola_set_bg_prio_off(this: Id, _cmd: Sel, p: u64, _off: u16
 }
 
 extern "C-unwind" fn cola_command_buffer(this: Id, _cmd: Sel) -> Id {
-    let cb = crear(&clases().cb, CommandBuffer { cola: retener(this), ordenes: Escritor::default(), retenidos: Vec::new(), al_acabar: Vec::new(), al_programar: Vec::new(), estado: 0, error: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), diccionario: std::ptr::null_mut() });
+    let cb = crear(&clases().cb, CommandBuffer { cola: retener(this), ordenes: Escritor::default(), retenidos: Vec::new(), al_acabar: Vec::new(), al_programar: Vec::new(), estado: 0, error: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), diccionario: std::ptr::null_mut(), senales: Vec::new(), esperas: Vec::new(), conjuntos: Vec::new() });
     // command buffer autoliberado, como en Metal
     // SAFETY: objeto recién creado.
     unsafe { objc::m0(cb, "autorelease") }
@@ -331,11 +333,14 @@ pub struct Buffer {
     purgeable: u64,
     externo: Option<(*mut c_void, *mut c_void)>,
     etiqueta: Id,
+    /// el heap del que sale (o nada), con su sitio en él; al soltarse el buffer, se descuenta del heap
+    pub(crate) en_heap: Option<crate::memoria::EnHeap>,
 }
 etiqueta_de!(Buffer);
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        crate::memoria::descontar(self.proyectado as u64);
         liberar_en_servidor(clase::BUFFER, self.id);
         // SAFETY: proyección hecha en nuevo_buffer.
         unsafe { munmap(self.ptr.cast(), self.proyectado) };
@@ -392,7 +397,8 @@ pub fn nuevo_buffer(len: usize, opciones: u64, datos: Option<&[u8]>) -> Result<I
         unsafe { munmap(p, proyectado) };
         return Err(er);
     }
-    Ok(crear(&clases().buffer, Buffer { id, ptr, len, proyectado, opciones, purgeable: 2, externo: None, etiqueta: std::ptr::null_mut() }))
+    crate::memoria::contar(proyectado as u64);
+    Ok(crear(&clases().buffer, Buffer { id, ptr, len, proyectado, opciones, purgeable: 2, externo: None, etiqueta: std::ptr::null_mut(), en_heap: None }))
 }
 
 pub fn nuevo_buffer_sin_copia(orig: *mut c_void, len: usize, opciones: u64, dealloc: *mut c_void) -> Result<Id, String> {
@@ -454,13 +460,15 @@ extern "C-unwind" fn buffer_modificado(_this: Id, _cmd: Sel, _r: NSRange) {}
 // ------------------------------------------------------------------ heap
 
 pub struct Heap {
-    tam: u64,
+    pub(crate) tam: u64,
     storage: u64,
     cache: u64,
     hazard: u64,
-    tipo: u64,
+    pub(crate) tipo: u64,
     purgeable: u64,
     etiqueta: Id,
+    /// lo ocupado (los recursos pueden soltarse en otro hilo)
+    pub(crate) cuenta: std::sync::Mutex<crate::memoria_logica::Cuenta>,
 }
 etiqueta_de!(Heap);
 
@@ -484,7 +492,8 @@ pub fn nuevo_heap(desc: Id) -> Id {
             objc::m0(desc, "type"),
         )
     };
-    crear(&clases().heap, Heap { tam: tam.max(4096), storage, cache, hazard, tipo, purgeable: 2, etiqueta: std::ptr::null_mut() })
+    let tam = tam.max(4096);
+    crear(&clases().heap, Heap { tam, storage, cache, hazard, tipo, purgeable: 2, etiqueta: std::ptr::null_mut(), cuenta: std::sync::Mutex::new(crate::memoria_logica::Cuenta::nueva(tam)) })
 }
 
 extern "C-unwind" fn heap_size(this: Id, _cmd: Sel) -> u64 {
@@ -507,9 +516,6 @@ extern "C-unwind" fn heap_opciones(this: Id, _cmd: Sel) -> u64 {
 extern "C-unwind" fn heap_tipo(this: Id, _cmd: Sel) -> u64 {
     estado::<Heap>(this).map(|h| h.tipo).unwrap_or(0)
 }
-extern "C-unwind" fn heap_max_avail(this: Id, _cmd: Sel, _align: u64) -> u64 {
-    estado::<Heap>(this).map(|h| h.tam).unwrap_or(0)
-}
 extern "C-unwind" fn heap_purgeable(this: Id, _cmd: Sel, state: u64) -> u64 {
     let Some(h) = estado::<Heap>(this) else { return 2 };
     let prev = h.purgeable;
@@ -517,12 +523,6 @@ extern "C-unwind" fn heap_purgeable(this: Id, _cmd: Sel, state: u64) -> u64 {
         h.purgeable = if state == 4 { 4 } else { state.max(2) };
     }
     prev
-}
-extern "C-unwind" fn heap_nuevo_buffer(_this: Id, _cmd: Sel, len: u64, opciones: u64) -> Id {
-    nuevo_buffer(len as usize, opciones, None).unwrap_or(std::ptr::null_mut())
-}
-extern "C-unwind" fn heap_nuevo_buffer_off(_this: Id, _cmd: Sel, len: u64, opciones: u64, _off: u64) -> Id {
-    nuevo_buffer(len as usize, opciones, None).unwrap_or(std::ptr::null_mut())
 }
 
 // ------------------------------------------------------------------ biblioteca y funciones
@@ -715,6 +715,11 @@ pub struct CommandBuffer {
     /// NSMutableArray por command buffer y lo suelta al recibirlo; si devolviéramos nil, el array se liberaría al
     /// momento y MPS escribiría en memoria ya liberada (WindowServer caía con `-[__NSMallocBlock__ addObject:]`).
     diccionario: Id,
+    /// encodeSignalEvent:value: y encodeWaitForEvent:value: (eventos retenidos)
+    pub(crate) senales: Vec<(Id, u64)>,
+    pub(crate) esperas: Vec<(Id, u64)>,
+    /// useResidencySet(s): (retenidos)
+    pub(crate) conjuntos: Vec<Id>,
 }
 etiqueta_de!(CommandBuffer);
 
@@ -724,7 +729,7 @@ impl Drop for CommandBuffer {
             // SAFETY: bloques copiados con _Block_copy.
             unsafe { _Block_release(b) };
         }
-        for o in self.retenidos.drain(..) {
+        for o in self.retenidos.drain(..).chain(self.senales.drain(..).map(|s| s.0)).chain(self.esperas.drain(..).map(|s| s.0)).chain(self.conjuntos.drain(..)) {
             soltar(o);
         }
         soltar(self.cola);
@@ -783,6 +788,7 @@ extern "C-unwind" fn cb_commit(this: Id, _cmd: Sel) {
             _Block_release(b);
         }
     }
+    crate::memoria::antes_de_ejecutar(c.cola, &c.esperas, &c.conjuntos);
     let mut e = Escritor::default();
     e.bytes(&c.ordenes.0);
     let r = pedir(tipo::COMANDOS, &e.0).and_then(|r| {
@@ -793,6 +799,8 @@ extern "C-unwind" fn cb_commit(this: Id, _cmd: Sel) {
         }
     });
     let Some(c) = estado::<CommandBuffer>(this) else { return };
+    // las señales van aunque haya fallado (en Metal la GPU sigue con el resto)
+    crate::memoria::senalar(&c.senales);
     match r {
         Ok(()) => c.estado = 4,
         Err(er) => {
@@ -979,23 +987,17 @@ pub fn registrar() {
         ("setPurgeableState:", buffer_purgeable as Imp, "Q@:Q"),
         ("didModifyRange:", buffer_modificado as Imp, "v@:{_NSRange=QQ}"),
         ("setResponsibleProcess:", nada_u as Imp, "v@:i"),
-        ("heap", nulo as Imp, "@@:"),
     ];
     comunes(&mut buffer);
     etiquetas!(buffer, Buffer);
     let mut heap: Vec<Metodo> = vec![
         ("size", heap_size as Imp, "Q@:"),
-        ("usedSize", cero as Imp, "Q@:"),
-        ("currentAllocatedSize", heap_size as Imp, "Q@:"),
         ("storageMode", heap_storage as Imp, "Q@:"),
         ("cpuCacheMode", heap_cache as Imp, "Q@:"),
         ("hazardTrackingMode", heap_hazard as Imp, "Q@:"),
         ("resourceOptions", heap_opciones as Imp, "Q@:"),
         ("type", heap_tipo as Imp, "Q@:"),
-        ("maxAvailableSizeWithAlignment:", heap_max_avail as Imp, "Q@:Q"),
         ("setPurgeableState:", heap_purgeable as Imp, "Q@:Q"),
-        ("newBufferWithLength:options:", heap_nuevo_buffer as Imp, "@@:QQ"),
-        ("newBufferWithLength:options:offset:", heap_nuevo_buffer_off as Imp, "@@:QQQ"),
     ];
     comunes(&mut heap);
     etiquetas!(heap, Heap);

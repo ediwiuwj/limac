@@ -53,6 +53,9 @@ fn main() {
         if std::env::args().nth(1).as_deref() == Some("render") {
             std::process::exit(render(d));
         }
+        if std::env::args().nth(1).as_deref() == Some("memoria") {
+            std::process::exit(memoria(d));
+        }
         std::process::exit(0);
     }
 }
@@ -229,4 +232,171 @@ fn render(d: Id) -> i32 {
         println!("render: {}", if bien { "CORRECTO" } else { "MAL" });
         if bien { 0 } else { 6 }
     }
+}
+
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MTLSizeAndAlign {
+    size: u64,
+    align: u64,
+}
+
+extern "C" {
+    static _NSConcreteGlobalBlock: [*const c_void; 32];
+}
+
+/// Un bloque global `void (^)(id<MTLSharedEvent>, uint64_t)` que apunta el valor recibido en OIDO.
+#[repr(C)]
+struct Bloque {
+    isa: *const c_void,
+    flags: i32,
+    reservado: i32,
+    invoke: extern "C" fn(*mut Bloque, Id, u64),
+    desc: *const DescBloque,
+}
+#[repr(C)]
+struct DescBloque {
+    reservado: u64,
+    tam: u64,
+}
+static OIDO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+extern "C" fn al_oir(_b: *mut Bloque, _ev: Id, v: u64) {
+    OIDO.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+static DESC_BLOQUE: DescBloque = DescBloque { reservado: 0, tam: std::mem::size_of::<Bloque>() as u64 };
+
+/// Heaps y recursos: la cuenta de un heap (buffers y una textura, desplazamientos, makeAliasable, liberar), fences
+/// entre dos blits, un MTLSharedEvent (señal de un command buffer, setSignaledValue:, espera, oyente) y un residency
+/// set.
+fn memoria(d: Id) -> i32 {
+    let mut fallos = 0;
+    let mut ver = |ok: bool, que: &str| {
+        println!("  {} {que}", if ok { "ok   " } else { "FALLO" });
+        if !ok {
+            fallos += 1;
+        }
+    };
+    // SAFETY: d es un MTLDevice; las clases de descriptores son las de Metal; firmas del protocolo.
+    unsafe {
+        let nuevo = |c: &str| -> Id { objc::m0(objc::m0::<Id>(objc::clase(c), "alloc"), "init") };
+        let sa: MTLSizeAndAlign = objc::m2(d, "heapBufferSizeAndAlignWithLength:options:", 1000u64, 0u64);
+        ver(sa == MTLSizeAndAlign { size: 1024, align: 256 }, &format!("heapBufferSizeAndAlign(1000) = {sa:?}"));
+        let td: Id = nuevo("MTLTextureDescriptor");
+        objc::m1::<u64, ()>(td, "setTextureType:", 2);
+        objc::m1::<u64, ()>(td, "setPixelFormat:", 70);
+        objc::m1::<u64, ()>(td, "setWidth:", 64);
+        objc::m1::<u64, ()>(td, "setHeight:", 64);
+        let st: MTLSizeAndAlign = objc::m1(d, "heapTextureSizeAndAlignWithDescriptor:", td);
+        ver(st == MTLSizeAndAlign { size: 16384, align: 4096 }, &format!("heapTextureSizeAndAlign(64×64 RGBA8) = {st:?}"));
+
+        let hd: Id = nuevo("MTLHeapDescriptor");
+        objc::m1::<u64, ()>(hd, "setSize:", 65536);
+        objc::m1::<u64, ()>(hd, "setStorageMode:", 0);
+        let heap: Id = objc::m1(d, "newHeapWithDescriptor:", hd);
+        if heap.is_null() {
+            println!("newHeapWithDescriptor: nil");
+            return 3;
+        }
+        let usado = |h: Id| -> u64 { objc::m0(h, "usedSize") };
+        let b1: Id = objc::m2(heap, "newBufferWithLength:options:", 1000u64, 0u64);
+        let b2: Id = objc::m2(heap, "newBufferWithLength:options:", 1000u64, 0u64);
+        ver(!b1.is_null() && !b2.is_null(), "dos buffers del heap");
+        ver(objc::m0::<Id>(b1, "heap") == heap, "-[buffer heap] es el heap");
+        let (o1, o2): (u64, u64) = (objc::m0(b1, "heapOffset"), objc::m0(b2, "heapOffset"));
+        ver(o1 == 0 && o2 == 1024, &format!("heapOffset {o1} y {o2}"));
+        ver(usado(heap) == 2048, &format!("usedSize {}", usado(heap)));
+        let disp: u64 = objc::m1(heap, "maxAvailableSizeWithAlignment:", 256u64);
+        ver(disp == 65536 - 2048, &format!("maxAvailableSizeWithAlignment: {disp}"));
+        let tex: Id = objc::m1(heap, "newTextureWithDescriptor:", td);
+        let otex: u64 = if tex.is_null() { 1 } else { objc::m0(tex, "heapOffset") };
+        ver(!tex.is_null() && otex == 4096 && objc::m0::<Id>(tex, "heap") == heap, &format!("textura del heap en {otex}"));
+        ver(usado(heap) == 2048 + 16384, &format!("usedSize con la textura {}", usado(heap)));
+        let b4: Id = objc::m2(heap, "newBufferWithLength:options:", 100u64, 0u64);
+        let antes = usado(heap);
+        objc::m0::<()>(b4, "release");
+        ver(antes - usado(heap) == 256, &format!("soltar un buffer libera 256 ({} -> {})", antes, usado(heap)));
+        let libre: Id = objc::m2(d, "newBufferWithLength:options:", 1000u64, 0u64);
+        ver(objc::m0::<Id>(libre, "heap").is_null(), "un buffer del dispositivo no tiene heap");
+        let asignado: u64 = objc::m0(d, "currentAllocatedSize");
+        ver(asignado > 0, &format!("currentAllocatedSize {asignado}"));
+
+        // fence entre dos blits: b1 -> b2 y luego b2 -> libre
+        let datos = objc::m0::<*mut u8>(b1, "contents");
+        for i in 0..1000 {
+            *datos.add(i) = (i * 7 % 251) as u8;
+        }
+        let fence: Id = objc::m0(d, "newFence");
+        ver(!fence.is_null(), "newFence");
+        objc::m1::<Id, ()>(fence, "setLabel:", objc::nsstring("valla"));
+        let cola: Id = objc::m0(d, "newCommandQueue");
+        let ev: Id = objc::m0(d, "newSharedEvent");
+        ver(!ev.is_null(), "newSharedEvent");
+        let copiar: unsafe extern "C" fn(Id, objc::Sel, Id, u64, Id, u64, u64) = std::mem::transmute(objc::objc_msgSend as *const ());
+        let cb: Id = objc::m0(cola, "commandBuffer");
+        let e1: Id = objc::m0(cb, "blitCommandEncoder");
+        copiar(e1, objc::sel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), b1, 0, b2, 0, 1000);
+        objc::m1::<Id, ()>(e1, "updateFence:", fence);
+        objc::m0::<()>(e1, "endEncoding");
+        let e2: Id = objc::m0(cb, "blitCommandEncoder");
+        objc::m1::<Id, ()>(e2, "waitForFence:", fence);
+        copiar(e2, objc::sel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), b2, 0, libre, 0, 1000);
+        objc::m0::<()>(e2, "endEncoding");
+        objc::m2::<Id, u64, ()>(cb, "encodeSignalEvent:value:", ev, 5);
+        objc::m0::<()>(cb, "commit");
+        objc::m0::<()>(cb, "waitUntilCompleted");
+        let fin = objc::m0::<*const u8>(libre, "contents");
+        let iguales = (0..1000).all(|i| *fin.add(i) == (i * 7 % 251) as u8);
+        ver(objc::m0::<u64>(cb, "status") == 4 && iguales, "dos blits con fence: los datos llegan");
+        ver(objc::m0::<u64>(ev, "signaledValue") == 5, &format!("encodeSignalEvent: deja {}", objc::m0::<u64>(ev, "signaledValue")));
+
+        // oyente y esperas del evento
+        let oyente: Id = nuevo("MTLSharedEventListener");
+        let bloque = Bloque { isa: _NSConcreteGlobalBlock.as_ptr().cast(), flags: 1 << 28, reservado: 0, invoke: al_oir, desc: &DESC_BLOQUE };
+        objc::m3::<Id, u64, *const Bloque, ()>(ev, "notifyListener:atValue:block:", oyente, 9, &bloque);
+        objc::m1::<u64, ()>(ev, "setSignaledValue:", 7);
+        ver(OIDO.load(std::sync::atomic::Ordering::SeqCst) == 0, "el oyente de 9 no oye 7");
+        ver(objc::m2::<u64, u64, i8>(ev, "waitUntilSignaledValue:timeoutMS:", 7, 10) != 0, "waitUntilSignaledValue:7");
+        ver(objc::m2::<u64, u64, i8>(ev, "waitUntilSignaledValue:timeoutMS:", 8, 10) == 0, "waitUntilSignaledValue:8 se agota");
+        objc::m1::<u64, ()>(ev, "setSignaledValue:", 9);
+        let t0 = std::time::Instant::now();
+        while OIDO.load(std::sync::atomic::Ordering::SeqCst) == 0 && t0.elapsed().as_millis() < 2000 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        ver(OIDO.load(std::sync::atomic::Ordering::SeqCst) == 9, &format!("el oyente oye 9 ({})", OIDO.load(std::sync::atomic::Ordering::SeqCst)));
+        let cb3: Id = objc::m0(cola, "commandBuffer");
+        objc::m2::<Id, u64, ()>(cb3, "encodeWaitForEvent:value:", ev, 9);
+        objc::m0::<()>(cb3, "commit");
+        ver(objc::m0::<u64>(cb3, "status") == 4, "encodeWaitForEvent: con el valor ya puesto");
+
+        // makeAliasable
+        objc::m0::<()>(b2, "makeAliasable");
+        ver(objc::m0::<i8>(b2, "isAliasable") != 0 && usado(heap) == 1024 + 16384, &format!("makeAliasable libera su sitio ({})", usado(heap)));
+
+        // residency set
+        let rd: Id = nuevo("MTLResidencySetDescriptor");
+        let mut err: Id = std::ptr::null_mut();
+        let rs: Id = objc::m2(d, "newResidencySetWithDescriptor:error:", rd, &mut err as *mut Id);
+        ver(!rs.is_null(), "newResidencySetWithDescriptor:error:");
+        if !rs.is_null() {
+            objc::m1::<Id, ()>(rs, "addAllocation:", libre);
+            objc::m1::<Id, ()>(rs, "addAllocation:", heap);
+            ver(objc::m0::<u64>(rs, "allocationCount") == 2 && objc::m1::<Id, i8>(rs, "containsAllocation:", heap) != 0, "addAllocation: (2)");
+            objc::m0::<()>(rs, "commit");
+            let tam: u64 = objc::m0(rs, "allocatedSize");
+            ver(tam >= 65536 + 4096, &format!("allocatedSize tras commit {tam}"));
+            objc::m1::<Id, ()>(cola, "addResidencySet:", rs);
+            let cb4: Id = objc::m0(cola, "commandBuffer");
+            objc::m1::<Id, ()>(cb4, "useResidencySet:", rs);
+            objc::m0::<()>(cb4, "commit");
+            ver(objc::m0::<u64>(cb4, "status") == 4, "command buffer con residency set");
+            let todas: Id = objc::m0(rs, "allAllocations");
+            ver(objc::m0::<u64>(todas, "count") == 2, "allAllocations");
+            objc::m0::<()>(rs, "removeAllAllocations");
+            ver(objc::m0::<u64>(rs, "allocationCount") == 0, "removeAllAllocations");
+            objc::m1::<Id, ()>(cola, "removeResidencySet:", rs);
+        }
+    }
+    println!("memoria: {}", if fallos == 0 { "CORRECTO".to_string() } else { format!("{fallos} fallos") });
+    if fallos == 0 { 0 } else { 6 }
 }

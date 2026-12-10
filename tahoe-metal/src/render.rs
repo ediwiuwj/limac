@@ -106,11 +106,14 @@ pub struct Textura {
     superficie: Id,
     plano: u64,
     etiqueta: Id,
+    /// el heap del que sale (o nada), con su sitio en él
+    pub(crate) en_heap: Option<crate::memoria::EnHeap>,
 }
 con_etiqueta!(Textura);
 
 impl Drop for Textura {
     fn drop(&mut self) {
+        crate::memoria::descontar(tam_estimado(self));
         clases::liberar_en_servidor(clase::TEXTURA, self.id);
         if !self.superficie.is_null() {
             // SAFETY: IOSurface retenida al crear la textura (CFRetain/CFRelease son retain/release).
@@ -126,7 +129,7 @@ fn iosurface(nombre: &std::ffi::CStr) -> *mut c_void {
     unsafe { dlsym(dlopen(c"/System/Library/Frameworks/IOSurface.framework/IOSurface".as_ptr(), 2), nombre.as_ptr()) }
 }
 
-fn nueva_textura(desc: Id, superficie: Id, plano: u64) -> Id {
+pub(crate) fn nueva_textura(desc: Id, superficie: Id, plano: u64) -> Id {
     // SAFETY: desc es un MTLTextureDescriptor (propiedades del protocolo).
     let (tipo, formato, mut ancho, mut alto, prof, niveles, capas, muestras, uso, almacen): (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) = unsafe {
         (
@@ -170,16 +173,12 @@ fn nueva_textura(desc: Id, superficie: Id, plano: u64) -> Id {
         return std::ptr::null_mut();
     }
     let superficie = retener(superficie);
-    crear(&clases_render().textura, Textura { id, tipo, formato, ancho, alto, prof: prof.max(1), niveles: niveles.max(1), capas: capas.max(1), muestras: muestras.max(1), uso, almacen, purgeable: 2, superficie, plano, etiqueta: std::ptr::null_mut() })
+    let t = Textura { id, tipo, formato, ancho, alto, prof: prof.max(1), niveles: niveles.max(1), capas: capas.max(1), muestras: muestras.max(1), uso, almacen, purgeable: 2, superficie, plano, etiqueta: std::ptr::null_mut(), en_heap: None };
+    crate::memoria::contar(tam_estimado(&t));
+    crear(&clases_render().textura, t)
 }
 
 extern "C-unwind" fn dev_textura(_this: Id, _cmd: Sel, desc: Id) -> Id {
-    nueva_textura(desc, std::ptr::null_mut(), 0)
-}
-extern "C-unwind" fn heap_textura(_this: Id, _cmd: Sel, desc: Id) -> Id {
-    nueva_textura(desc, std::ptr::null_mut(), 0)
-}
-extern "C-unwind" fn heap_textura_off(_this: Id, _cmd: Sel, desc: Id, _off: u64) -> Id {
     nueva_textura(desc, std::ptr::null_mut(), 0)
 }
 extern "C-unwind" fn buf_textura(this: Id, _cmd: Sel, desc: Id, offset: u64, bpr: u64) -> Id {
@@ -238,7 +237,7 @@ extern "C-unwind" fn tex_no(_this: Id, _cmd: Sel) -> Bool {
     0
 }
 
-fn bytes_por_pixel(formato: u64) -> u64 {
+pub(crate) fn bytes_por_pixel(formato: u64) -> u64 {
     match formato {
         1 | 10..=14 | 253 => 1,
         20..=34 | 40..=43 => 2,
@@ -250,7 +249,10 @@ fn bytes_por_pixel(formato: u64) -> u64 {
 }
 
 extern "C-unwind" fn tex_allocated(this: Id, _cmd: Sel) -> u64 {
-    let Some(t) = estado::<Textura>(this) else { return 0 };
+    estado::<Textura>(this).map(|t| t.en_heap.as_ref().map(|h| h.tam).unwrap_or_else(|| tam_estimado(t))).unwrap_or(0)
+}
+
+fn tam_estimado(t: &Textura) -> u64 {
     let base = t.ancho.max(1)
         .saturating_mul(t.alto.max(1))
         .saturating_mul(t.prof.max(1))
@@ -932,7 +934,6 @@ pub fn registrar(dispositivo: Class) {
         ("iosurfacePlane", tex_plano as Imp, "Q@:"),
         ("parentTexture", tex_nil as Imp, "@@:"),
         ("buffer", tex_nil as Imp, "@@:"),
-        ("heap", tex_nil as Imp, "@@:"),
         ("rootResource", tex_nil as Imp, "@@:"),
         ("isFramebufferOnly", tex_no as Imp, "c@:"),
         ("replaceRegion:mipmapLevel:withBytes:bytesPerRow:", tex_reemplazar as Imp, "v@:{MTLRegion={MTLOrigin=QQQ}{MTLSize=QQQ}}Q^vQ"),
@@ -997,8 +998,6 @@ pub fn registrar(dispositivo: Class) {
     }
     objc::metodo(clases::clases().biblioteca.cls, "newFunctionWithName:constantValues:error:", bib_funcion_constantes as Imp, "@@:@@^@");
     objc::metodo(clases::clases().biblioteca.cls, "newFunctionWithDescriptor:error:", bib_funcion_descriptor as Imp, "@@:@^@");
-    objc::metodo(clases::clases().heap.cls, "newTextureWithDescriptor:", heap_textura as Imp, "@@:@");
-    objc::metodo(clases::clases().heap.cls, "newTextureWithDescriptor:offset:", heap_textura_off as Imp, "@@:@Q");
     let mut ds: Vec<Metodo> = Vec::new();
     etq(&mut ds, clases::etiqueta::<DepthStencil> as Imp, clases::poner_etiqueta::<DepthStencil> as Imp);
     let _ = CLASE_DS.set(nueva_clase("TahoeMTLDepthStencilState", &["MTLDepthStencilState"], &ds));
