@@ -908,4 +908,183 @@ impl Module {
     pub fn function(&self, name: &str) -> Option<&Function> {
         self.functions.iter().find(|f| f.name == name)
     }
+
+    /// Funciones externas que el pipeline tiene que enlazar (`extern` de Metal: la declaración se llama
+    /// `<nombre>.MTL_VISIBLE_FN_REF`): los nombres sin el sufijo.
+    pub fn externas(&self) -> Vec<String> {
+        self.functions.iter().filter(|f| f.is_proto).filter_map(|f| f.name.strip_suffix(SUFIJO_VISIBLE).map(str::to_string)).collect()
+    }
+
+    /// Une `otro` a este módulo (funciones, globales, valores y metadatos, con los tipos iguales compartidos) y
+    /// resuelve cada `<nombre>.MTL_VISIBLE_FN_REF` con la definición `<nombre>` de los dos módulos. Si `alias` da otro
+    /// nombre para una externa (p. ej. la única función enlazada del pipeline), se usa ese. Devuelve las que quedan
+    /// sin resolver.
+    pub fn enlazar(&mut self, otro: &Module, alias: &HashMap<String, String>) -> Vec<String> {
+        // tipos: los de `otro` que ya existan (estructuralmente) se comparten; si no, se añaden
+        let mut tmap: Vec<TypeId> = Vec::with_capacity(otro.types.len());
+        for t in &otro.types {
+            let r = |x: &TypeId, tmap: &Vec<TypeId>| tmap.get(*x).copied().unwrap_or(*x);
+            let nt = match t {
+                Type::Array(n, e) => Type::Array(*n, r(e, &tmap)),
+                Type::Vector(n, e) => Type::Vector(*n, r(e, &tmap)),
+                Type::Struct { name, packed, elems } => Type::Struct { name: name.clone(), packed: *packed, elems: elems.iter().map(|e| r(e, &tmap)).collect() },
+                Type::Function { vararg, ret, params } => Type::Function { vararg: *vararg, ret: r(ret, &tmap), params: params.iter().map(|e| r(e, &tmap)).collect() },
+                otro => otro.clone(),
+            };
+            // los tipos se definen antes de usarse salvo en estructuras recursivas (por nombre): esas se añaden aparte
+            let id = match self.types.iter().position(|x| *x == nt) {
+                Some(i) => i,
+                None => {
+                    self.types.push(nt);
+                    self.types.len() - 1
+                }
+            };
+            tmap.push(id);
+        }
+        let ty = |x: TypeId| tmap.get(x).copied().unwrap_or(x);
+        // valores: cada función tiene como prefijo de su tabla los valores del módulo (el inliner cuenta con eso), así
+        // que el prefijo pasa a ser [los de este módulo][los de `otro`] y los números locales se corren
+        let (df, dg, dm) = (self.functions.len(), self.globals.len(), self.md.len());
+        let (na, nb) = (self.values.len(), otro.values.len());
+        let valor_b = |v: &Value| -> Value {
+            let kind = match &v.kind {
+                ValueKind::Function(f) => ValueKind::Function(f + df),
+                ValueKind::Global(g) => ValueKind::Global(g + dg),
+                ValueKind::Metadata(m) => ValueKind::Metadata(m + dm),
+                ValueKind::Const(c) => {
+                    let mut c = c.clone();
+                    if let Const::Expr { code, ops } = &mut c {
+                        for i in tipos_expr(*code, ops.len()) {
+                            if let Some(o) = ops.get_mut(i) {
+                                *o = ty(*o as usize) as u64;
+                            }
+                        }
+                    }
+                    mapear_const(&mut c, &|x| x + na);
+                    ValueKind::Const(c)
+                }
+                k => k.clone(),
+            };
+            Value { ty: ty(v.ty), kind }
+        };
+        let modulo_a: Vec<Value> = self.values.clone();
+        let modulo_b: Vec<Value> = otro.values.iter().map(&valor_b).collect();
+        // funciones de este módulo: se insertan los valores de `otro` tras el prefijo
+        let mv_a = |x: ValueId| if x >= 1_000_000_000 || x < na { x } else { x + nb };
+        for f in &mut self.functions {
+            if f.values.len() < na {
+                continue;
+            }
+            let locales = f.values.split_off(na);
+            f.values.extend(modulo_b.iter().cloned());
+            f.values.extend(locales);
+            for v in f.values.iter_mut().skip(na + nb) {
+                if let ValueKind::Const(c) = &mut v.kind {
+                    mapear_const(c, &mv_a);
+                }
+            }
+            desplazar_ids(f, &mv_a);
+        }
+        self.values.extend(modulo_b.iter().cloned());
+        for g in &otro.globals {
+            self.globals.push(Global { name: g.name.clone(), ty: ty(g.ty), addrspace: g.addrspace, is_const: g.is_const, init: g.init.map(|i| i + na) });
+        }
+        for m in &otro.md {
+            self.md.push(match m {
+                Md::Value(t, v) => Md::Value(ty(*t), v + na),
+                Md::Node(n) => Md::Node(n.iter().map(|x| x.map(|i| i + dm)).collect()),
+                x => x.clone(),
+            });
+        }
+        // funciones de `otro`: el prefijo de este módulo delante y todo corrido en na
+        let mv_b = |x: ValueId| if x >= 1_000_000_000 { x } else { x + na };
+        for f in &otro.functions {
+            let mut nf = f.clone();
+            nf.ty = ty(f.ty);
+            nf.values = modulo_a.iter().cloned().chain(f.values.iter().map(&valor_b)).collect();
+            for b in &mut nf.blocks {
+                for i in &mut b.insts {
+                    i.ty = ty(i.ty);
+                    match &mut i.inst {
+                        Inst::Gep { src_ty, .. } => *src_ty = ty(*src_ty),
+                        Inst::Alloca { ty: t, .. } => *t = ty(*t),
+                        Inst::Call { fnty, .. } => *fnty = ty(*fnty),
+                        _ => {}
+                    }
+                }
+            }
+            desplazar_ids(&mut nf, &mv_b);
+            self.functions.push(nf);
+        }
+        // las externas, a su definición
+        let mut destino: HashMap<usize, usize> = HashMap::new();
+        let mut faltan = Vec::new();
+        for (i, f) in self.functions.iter().enumerate() {
+            let Some(nombre) = f.name.strip_suffix(SUFIJO_VISIBLE).filter(|_| f.is_proto) else { continue };
+            let buscado = alias.get(nombre).map(String::as_str).unwrap_or(nombre);
+            match self.functions.iter().position(|g| !g.is_proto && g.name == buscado) {
+                Some(d) => {
+                    destino.insert(i, d);
+                }
+                None => faltan.push(nombre.to_string()),
+            }
+        }
+        for f in &mut self.functions {
+            for v in &mut f.values {
+                if let ValueKind::Function(c) = &mut v.kind {
+                    if let Some(&d) = destino.get(c) {
+                        *c = d;
+                    }
+                }
+            }
+        }
+        faltan.sort();
+        faltan.dedup();
+        faltan
+    }
 }
+
+/// Operandos de una expresión constante que son tipos (ver `constante` en interp.rs); el resto, valores.
+fn tipos_expr(code: u64, n: usize) -> Vec<usize> {
+    match code {
+        11 => vec![1],
+        32 => std::iter::once(0).chain((2..n).step_by(2)).collect(),
+        20 | 12 if n % 2 == 1 => std::iter::once(0).chain((1..n).step_by(2)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Los valores que nombra una constante (agregados y expresiones), por `mv`.
+fn mapear_const(c: &mut Const, mv: &dyn Fn(ValueId) -> ValueId) {
+    match c {
+        Const::Aggregate(ids) => ids.iter_mut().for_each(|x| *x = mv(*x)),
+        Const::Expr { code, ops } => {
+            let tipos = tipos_expr(*code, ops.len());
+            let valores: Vec<usize> = match *code {
+                11 => vec![2],
+                32 | 20 | 12 if !tipos.is_empty() => (0..ops.len()).filter(|i| *i != 0 && !tipos.contains(i) && !(*code == 32 && *i == 1)).collect(),
+                _ => Vec::new(),
+            };
+            for i in valores {
+                if let Some(o) = ops.get_mut(i) {
+                    *o = mv(*o as usize) as u64;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Renumera los valores que usan los argumentos y las instrucciones de una función.
+fn desplazar_ids(f: &mut Function, mv: &dyn Fn(ValueId) -> ValueId) {
+    f.args.iter_mut().for_each(|x| *x = mv(*x));
+    for b in &mut f.blocks {
+        for i in &mut b.insts {
+            i.inst = super::inline::remapear(&i.inst, mv, &|x| x);
+            i.val = i.val.map(mv);
+        }
+    }
+}
+
+/// Sufijo de la declaración de una función externa (`extern` de Metal) que se enlaza al crear el pipeline.
+pub const SUFIJO_VISIBLE: &str = ".MTL_VISIBLE_FN_REF";

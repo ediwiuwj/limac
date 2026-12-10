@@ -45,8 +45,9 @@ pub mod tipo {
     /// atributo, u32 formato (MTLVertexFormat), u32 offset, u32 buffer}, u32 n layouts, n × {u32 buffer, u32 paso, u32
     /// función de paso}, u32 n colores, n × {u32 formato (MTLPixelFormat), u32 mezcla activa, 6 × u32 factores y
     /// operaciones (MTLBlendFactor/MTLBlendOperation: src rgb, dst rgb, op rgb, src alfa, dst alfa, op alfa), u32
-    /// máscara (MTLColorWriteMask)}, u32 formato de profundidad, u32 clase de topología}. Constantes: {u32 n, n × {u32
-    /// índice, u32 tipo (MTLDataType), bytes valor}}. Respuesta vacía.
+    /// máscara (MTLColorWriteMask)}, u32 formato de profundidad, u32 clase de topología, [opcional] 2 × {u32 n, n ×
+    /// función} (las linkedFunctions del vertex y del fragment, con el mismo formato que vertex y fragment)}.
+    /// Constantes: {u32 n, n × {u32 índice, u32 tipo (MTLDataType), bytes valor}}. Respuesta vacía.
     pub const PIPELINE_RENDER: u32 = 11;
     /// servidor → driver: error (texto).
     pub const ERROR: u32 = 0xffff_ffff;

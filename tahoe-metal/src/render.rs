@@ -508,6 +508,12 @@ impl Drop for PipelineRender {
     }
 }
 
+/// ¿Responde `o` al selector? (propiedades que no tienen todas las versiones de macOS)
+fn responde(o: Id, sel: &str) -> bool {
+    // SAFETY: respondsToSelector: es de NSObject.
+    !o.is_null() && unsafe { objc::m1::<objc::Sel, Bool>(o, "respondsToSelector:", objc::sel(sel)) } != 0
+}
+
 /// Biblioteca, nombre y constantes de una función (o ceros si es nil).
 fn funcion(f: Id, e: &mut Escritor) {
     match estado::<Funcion>(f) {
@@ -591,6 +597,27 @@ fn nuevo_pipeline_render(d: Id, error: *mut Id) -> Id {
             e.u32(m);
         }
         e.u32(objc::m0::<u64>(d, "depthAttachmentPixelFormat") as u32).u32(objc::m0::<u64>(d, "inputPrimitiveTopology") as u32);
+        // funciones enlazadas (MTLLinkedFunctions: functions y privateFunctions) del vertex y del fragment: las que
+        // resuelven las funciones externas de los shaders (`custom_fn.MTL_VISIBLE_FN_REF`)
+        for propiedad in ["vertexLinkedFunctions", "fragmentLinkedFunctions"] {
+            let mut fs: Vec<Id> = Vec::new();
+            let lf: Id = if responde(d, propiedad) { objc::m0(d, propiedad) } else { std::ptr::null_mut() };
+            if !lf.is_null() {
+                for lista in ["functions", "privateFunctions"] {
+                    let arr: Id = if responde(lf, lista) { objc::m0(lf, lista) } else { std::ptr::null_mut() };
+                    if arr.is_null() {
+                        continue;
+                    }
+                    for i in 0..objc::m0::<u64>(arr, "count") {
+                        fs.push(objc::m1(arr, "objectAtIndex:", i));
+                    }
+                }
+            }
+            e.u32(fs.len() as u32);
+            for f in fs {
+                funcion(f, &mut e);
+            }
+        }
     }
     match pedir(tipo::PIPELINE_RENDER, &e.0) {
         Ok(_) => crear(&clases_render().pipeline, PipelineRender { id, etiqueta: std::ptr::null_mut() }),

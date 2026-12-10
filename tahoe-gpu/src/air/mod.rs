@@ -12,6 +12,34 @@ pub mod spirv;
 
 use ir::{Const, Md, Module, Type, ValueKind};
 
+/// Enlaza las funciones externas de `m` (`extern` de Metal, `<nombre>.MTL_VISIBLE_FN_REF`) con las funciones que el
+/// pipeline da para enlazar (`linkedFunctions`: nombre y módulo de cada una). Si una externa no tiene una enlazada con
+/// su nombre y el pipeline da una sola, se usa esa (las funciones «stitchable» suelen tener otro nombre).
+pub fn enlazar_externas(m: &mut Module, enlazadas: &[(String, Module)]) -> Result<(), String> {
+    let externas = m.externas();
+    if externas.is_empty() {
+        return Ok(());
+    }
+    let mut alias = std::collections::HashMap::new();
+    if let [(unica, _)] = enlazadas {
+        for x in &externas {
+            if !enlazadas.iter().any(|(n, _)| n == x) {
+                alias.insert(x.clone(), unica.clone());
+            }
+        }
+    }
+    let mut faltan = externas.clone();
+    for (_, otro) in enlazadas {
+        faltan = m.enlazar(otro, &alias);
+    }
+    if faltan.is_empty() {
+        Ok(())
+    } else {
+        let dadas: Vec<&str> = enlazadas.iter().map(|(n, _)| n.as_str()).collect();
+        Err(format!("funciones externas sin enlazar: {faltan:?} (el pipeline enlaza {dadas:?})"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Etapa {
     Kernel,

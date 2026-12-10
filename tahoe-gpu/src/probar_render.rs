@@ -24,10 +24,19 @@ fn traducir(b: &metallib::Biblioteca, nombre: &str, op: &spirv::Opciones) -> Res
 /// buffer y el fragment devuelve el color de destino con rojo y azul cambiados (`[[color(0)]]` como argumento). Sobre
 /// rojo, un dibujo deja azul la mitad de abajo a la izquierda; dos dibujos seguidos la dejan roja otra vez (el segundo
 /// tiene que ver lo que escribió el primero). Con TAHOE_GPU_DESPLAZAR=n el buffer de posiciones va n bytes dentro.
-fn probar_destino(rv: &str, rf: &str) -> Res<()> {
+/// Con más archivos, son las funciones que el pipeline enlaza al fragment (`linkedFunctions`; pruebas/frag_externa.ll
+/// llama a una función externa y pruebas/cambiar_rb.ll la da, con otro nombre).
+fn probar_destino(rv: &str, rf: &str, enlazadas: &[String]) -> Res<()> {
+    let modulo = |ruta: &str| -> Res<air::ir::Module> { air::ir::leer(&std::fs::read(ruta).map_err(|e| format!("{ruta}: {e}"))?) };
+    let mut otras = Vec::new();
+    for ruta in enlazadas {
+        let m = modulo(ruta)?;
+        let nombre = m.functions.iter().find(|f| !f.is_proto).map(|f| f.name.clone()).ok_or_else(|| format!("{ruta}: sin funciones"))?;
+        otras.push((nombre, m));
+    }
     let leer = |ruta: &str, op: &spirv::Opciones| -> Res<spirv::Traduccion> {
-        let d = std::fs::read(ruta).map_err(|e| format!("{ruta}: {e}"))?;
-        let m = air::ir::leer(&d)?;
+        let mut m = modulo(ruta)?;
+        air::enlazar_externas(&mut m, &otras)?;
         let e = air::entradas(&m).into_iter().next().ok_or("sin entrada")?;
         spirv::traducir(&m, &e, op)
     };
@@ -103,8 +112,8 @@ fn probar_destino(rv: &str, rf: &str) -> Res<()> {
 }
 
 pub fn probar_render(a: Vec<String>) -> Res<()> {
-    if let [rv, rf] = &a[..] {
-        return probar_destino(rv, rf);
+    if a.len() >= 2 && a[0].ends_with(".bc") {
+        return probar_destino(&a[0], &a[1], &a[2..]);
     }
     let ruta = a.first().ok_or("uso: tahoe-gpu probar-render <default.metallib de QuartzCore> | <vert.bc> <frag.bc>")?;
     let d = std::fs::read(ruta).map_err(|e| format!("{ruta}: {e}"))?;

@@ -395,11 +395,29 @@ impl Cliente {
                     ));
                 }
                 let (_prof, _topo) = (l.u32()?, l.u32()?);
-                let traducir = |bib: u32, func: &str, op: &spirv::Opciones, por_nombre: &[(String, V)]| -> std::io::Result<spirv::Traduccion> {
+                // funciones enlazadas (linkedFunctions) del vertex y del fragment; los clientes viejos no las mandan
+                let mut enlazadas: [Vec<(u32, String)>; 2] = Default::default();
+                for k in 0..2 {
+                    let Ok(n) = l.u32() else { break };
+                    for _ in 0..n {
+                        let (b, nombre) = (l.u32()?, l.texto()?);
+                        let _ = leer_constantes(&mut l)?;
+                        if b != 0 {
+                            enlazadas[k].push((b, nombre));
+                        }
+                    }
+                }
+                let modulo = |bib: u32, func: &str| -> std::io::Result<air::ir::Module> {
                     let datos = self.bibliotecas.get(&bib).ok_or_else(|| io(format!("biblioteca {bib} desconocida")))?;
                     let b = metallib::Biblioteca::leer(datos).map_err(io)?;
                     let f = b.funciones.iter().find(|f| f.nombre == func).ok_or_else(|| io(format!("la biblioteca no tiene «{func}»")))?;
-                    let m = air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)?;
+                    air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)
+                };
+                let modulos_enlazados = |k: usize| -> std::io::Result<Vec<(String, air::ir::Module)>> { enlazadas[k].iter().map(|(b, n)| Ok((n.clone(), modulo(*b, n)?))).collect() };
+                let (en_v, en_f) = (modulos_enlazados(0)?, modulos_enlazados(1)?);
+                let traducir = |bib: u32, func: &str, op: &spirv::Opciones, por_nombre: &[(String, V)]| -> std::io::Result<spirv::Traduccion> {
+                    let mut m = modulo(bib, func)?;
+                    air::enlazar_externas(&mut m, if op.set == 0 { &en_v } else { &en_f }).map_err(|er| io(format!("{func}: {er}")))?;
                     let ent = air::entradas(&m).into_iter().next().ok_or_else(|| io("sin punto de entrada".into()))?;
                     // las constantes por nombre, a su índice en esta función
                     let mut op2 = spirv::Opciones { constantes: op.constantes.clone(), varyings: op.varyings.clone(), set: op.set, desplazamientos: op.desplazamientos };
