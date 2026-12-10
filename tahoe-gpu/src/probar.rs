@@ -70,6 +70,11 @@ pub fn probar(a: Vec<String>) -> Res<()> {
     for b in t.indirectos.iter().map(|x| x.buffer).collect::<std::collections::BTreeSet<_>>() {
         if let Some((tam, alin, campos)) = air::campos_argumentos(&m, &e, b) {
             println!("argument buffer {b}: {tam} bytes (alineación {alin}), campos {:?}", campos.iter().map(|c| (c.id, c.desplazamiento, c.clase)).collect::<Vec<_>>());
+            for c in campos.iter().filter(|c| c.clase == 3) {
+                if let Some((tam, alin, sub)) = air::campos_argumentos_ruta(&m, &e, b, &[c.id]) {
+                    println!("  anidado en el campo {}: {tam} bytes (alineación {alin}), campos {:?}", c.id, sub.iter().map(|c| (c.id, c.desplazamiento, c.clase)).collect::<Vec<_>>());
+                }
+            }
         }
     }
 

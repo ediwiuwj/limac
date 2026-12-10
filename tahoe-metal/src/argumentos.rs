@@ -24,6 +24,8 @@ struct Campo {
 }
 
 pub struct ArgEncoder {
+    /// De dónde sale la forma (biblioteca, función, índice de buffer, ruta de campos anidados), si es de una función
+    origen: Option<(u32, String, u32, Vec<u32>)>,
     campos: Vec<Campo>,
     largo: u64,
     alin: u64,
@@ -77,7 +79,10 @@ impl ArgEncoder {
 }
 
 fn nuevo(campos: Vec<Campo>, largo: u64, alin: u64) -> Id {
-    crear(CLASE.get().expect("clase sin registrar"), ArgEncoder { campos, largo, alin: alin.max(1), destino: std::ptr::null_mut(), etiqueta: std::ptr::null_mut() })
+    nuevo_de(None, campos, largo, alin)
+}
+fn nuevo_de(origen: Option<(u32, String, u32, Vec<u32>)>, campos: Vec<Campo>, largo: u64, alin: u64) -> Id {
+    crear(CLASE.get().expect("clase sin registrar"), ArgEncoder { origen, campos, largo, alin: alin.max(1), destino: std::ptr::null_mut(), etiqueta: std::ptr::null_mut() })
 }
 
 /// Lo que se escribe en el argument buffer para un recurso (0 si es nil o no es nuestro).
@@ -167,9 +172,15 @@ extern "C-unwind" fn ae_sin_soporte(this: Id, cmd: Sel, _o: Id, i: u64) {
         a.escribir(i, 0);
     }
 }
-extern "C-unwind" fn ae_anidado(_this: Id, _cmd: Sel, i: u64) -> Id {
-    registro(&format!("newArgumentEncoderForBufferAtIndex:{i}: argument buffers anidados sin soporte aún"));
-    std::ptr::null_mut()
+/// -[MTLArgumentEncoder newArgumentEncoderForBufferAtIndex:]: la forma del argument buffer al que apunta el campo
+/// `i` (solo en encoders que salen de una función: la da el servidor siguiendo la ruta de campos).
+extern "C-unwind" fn ae_anidado(this: Id, _cmd: Sel, i: u64) -> Id {
+    let Some((bib, func, indice, mut ruta)) = estado::<ArgEncoder>(this).and_then(|a| a.origen.clone()) else {
+        registro(&format!("newArgumentEncoderForBufferAtIndex:{i}: encoder sin función de origen, sin soporte aún"));
+        return std::ptr::null_mut();
+    };
+    ruta.push(i as u32);
+    pedir_forma(bib, &func, indice, ruta)
 }
 
 // ---------------------------------------------------------------- creación
@@ -232,12 +243,21 @@ extern "C-unwind" fn dev_encoder_argumentos(_this: Id, _cmd: Sel, lista: Id) -> 
 extern "C-unwind" fn fun_encoder(this: Id, _cmd: Sel, indice: u64) -> Id {
     let Some(f) = estado::<Funcion>(this) else { return std::ptr::null_mut() };
     let bib = estado::<clases::Biblioteca>(f.biblioteca).map(|b| b.id).unwrap_or(0);
+    pedir_forma(bib, &f.nombre.clone(), indice as u32, Vec::new())
+}
+
+/// Pide al servidor la forma del argument buffer `indice` de la función (o, con `ruta`, de uno anidado) y crea su
+/// encoder.
+fn pedir_forma(bib: u32, func: &str, indice: u32, ruta: Vec<u32>) -> Id {
     let mut e = Escritor::default();
-    e.u32(bib).texto(&f.nombre).u32(indice as u32);
+    e.u32(bib).texto(func).u32(indice).u32(ruta.len() as u32);
+    for &x in &ruta {
+        e.u32(x);
+    }
     let r = match pedir(tipo::ARGUMENTOS, &e.0) {
         Ok(r) => r,
         Err(er) => {
-            registro(&format!("newArgumentEncoderWithBufferIndex:{indice} de {}: {er}", f.nombre));
+            registro(&format!("argument encoder {indice} {ruta:?} de {func}: {er}"));
             return std::ptr::null_mut();
         }
     };
@@ -255,9 +275,9 @@ extern "C-unwind" fn fun_encoder(this: Id, _cmd: Sel, indice: u64) -> Id {
         Ok((tam as u64, alin as u64, campos))
     };
     match leer(&mut l) {
-        Ok((tam, alin, campos)) if !campos.is_empty() => nuevo(campos, tam, alin),
+        Ok((tam, alin, campos)) if !campos.is_empty() => nuevo_de(Some((bib, func.to_string(), indice, ruta)), campos, tam, alin),
         _ => {
-            registro(&format!("newArgumentEncoderWithBufferIndex:{indice}: {} no recibe un argument buffer ahí", f.nombre));
+            registro(&format!("argument encoder {indice} {ruta:?}: {func} no recibe un argument buffer ahí"));
             std::ptr::null_mut()
         }
     }

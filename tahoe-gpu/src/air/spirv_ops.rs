@@ -305,7 +305,13 @@ impl Tr<'_> {
                 let p = self.tv(*ptr)?;
                 if let (Type::Ptr(_), TV::Ptr(Base::Buf(i), o)) = (&m.types[ty], &p) {
                     if i & VIRTUAL == 0 {
-                        return self.cargar_indirecto(*i, *o).map(Some);
+                        return self.cargar_indirecto(*i, *o, *o).map(Some);
+                    }
+                    // argument buffer anidado: un campo (desplazamiento fijo) del buffer al que apunta otro
+                    if i & ELEMENTO == 0 {
+                        if let Some(c) = self.campo_anidado(*i, *o) {
+                            return self.cargar_indirecto(*i, Off::C(c), *o).map(Some);
+                        }
                     }
                 }
                 TV::Id(self.cargar_tv(p, ty)?)
@@ -1380,7 +1386,16 @@ impl Tr<'_> {
     /// sabe por cómo se usa (primer argumento de una función de texturas: textura; segundo: sampler; si no, puntero a
     /// un buffer). El shader no lo lee de la memoria salvo el desplazamiento de un buffer: el servidor enlaza lo que
     /// diga el buffer en el binding del recurso (ver `Indirecto`).
-    fn cargar_indirecto(&mut self, buf: u32, o: Off) -> Res<TV> {
+    /// El desplazamiento `o` dentro del recurso virtual `buf`, si es el leído de su argument buffer más una constante.
+    fn campo_anidado(&self, buf: u32, o: Off) -> Option<i64> {
+        let Off::Id(w) = o else { return None };
+        let (raiz, c) = self.sumas.get(&w).copied().unwrap_or((w, 0));
+        (self.bases_virtuales.get(&raiz) == Some(&buf)).then_some(c)
+    }
+
+    /// `o` es el desplazamiento del recurso en el argument buffer `buf`; `mem`, dónde está en la memoria enlazada (el
+    /// mismo, salvo en un argument buffer anidado, que se enlaza en el inicio de su buffer).
+    fn cargar_indirecto(&mut self, buf: u32, o: Off, mem: Off) -> Res<TV> {
         let v = self.actual.ok_or("load sin valor")?;
         let mut clase = 2u8;
         'usos: for bb in &self.f.blocks {
@@ -1439,10 +1454,13 @@ impl Tr<'_> {
                 // el desplazamiento del buffer va en los 32 bits bajos de lo que hay en el argument buffer
                 let o = match elemento {
                     Some((_, w)) => Off::Id(w),
-                    None => Off::C(c as i64),
+                    None => mem,
                 };
                 let (p, _) = self.palabra(Base::Buf(buf), o)?;
                 let w = self.b.load(self.t_u32, None, p, None, []).unwrap();
+                if elemento.is_none() {
+                    self.bases_virtuales.insert(w, idx);
+                }
                 TV::Ptr(Base::Buf(idx), Off::Id(w))
             }
         })

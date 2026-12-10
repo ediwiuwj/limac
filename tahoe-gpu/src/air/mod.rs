@@ -246,12 +246,31 @@ pub struct CampoArgumento {
 /// campos). `air.struct_type_info` es una lista plana de grupos `desplazamiento, tamaño, elementos, tipo, nombre` y
 /// pares `clave, valor`; cada recurso lleva `"air.indirect_argument", !{id, clase, "air.location_index", id, ...}`.
 pub fn campos_argumentos(m: &Module, e: &Entrada, buffer: u32) -> Option<(u32, u32, Vec<CampoArgumento>)> {
+    campos_argumentos_ruta(m, e, buffer, &[])
+}
+
+/// Como `campos_argumentos`, de un argument buffer anidado: `ruta` son los ids de los campos de buffer que se siguen
+/// desde el argumento (newArgumentEncoderForBufferAtIndex:).
+pub fn campos_argumentos_ruta(m: &Module, e: &Entrada, buffer: u32, ruta: &[u32]) -> Option<(u32, u32, Vec<CampoArgumento>)> {
     let d = e.argumentos.iter().find(|d| matches!(d.clase.as_str(), "air.indirect_buffer" | "air.buffer") && d.int_tras("air.location_index") == Some(buffer as i64))?;
+    let mut d = Descripcion { indice: d.indice, clase: d.clase.clone(), datos: d.datos.clone() };
+    for &id in ruta {
+        let (_, _, _, subs) = forma_argumentos(m, &d)?;
+        d = subs.into_iter().find(|(i, _)| *i == id)?.1;
+    }
+    let (tam, alin, campos, _) = forma_argumentos(m, &d)?;
+    Some((tam, alin, campos))
+}
+
+/// Tamaño, alineación y campos del struct de un argument buffer (de su `air.struct_type_info`), y la descripción de
+/// cada campo de buffer (con la suya, si es otro argument buffer).
+fn forma_argumentos(m: &Module, d: &Descripcion) -> Option<(u32, u32, Vec<CampoArgumento>, Vec<(u32, Descripcion)>)> {
     let Some(Dato::Nodo(n)) = d.tras("air.struct_type_info") else { return None };
     let tam = d.int_tras("air.arg_type_size").unwrap_or(0) as u32;
     let alin = d.int_tras("air.arg_type_align_size").unwrap_or(8) as u32;
     let ops: Vec<Dato> = m.md_node(*n)?.iter().map(|&o| dato(m, o)).collect();
     let mut campos = Vec::new();
+    let mut subs = Vec::new();
     let mut k = 0;
     while k + 4 < ops.len() {
         let (Dato::Int(off), Dato::Int(tm), Dato::Int(cu)) = (&ops[k], &ops[k + 1], &ops[k + 2]) else {
@@ -284,6 +303,9 @@ pub fn campos_argumentos(m: &Module, e: &Entrada, buffer: u32) -> Option<(u32, u
         };
         let id = sd.int_tras("air.location_index").unwrap_or(0) as u32;
         campos.push(CampoArgumento { id, desplazamiento: off, tamano: tm, cuenta: cu, clase });
+        if clase == 3 {
+            subs.push((id, sd));
+        }
     }
-    Some((tam, alin, campos))
+    Some((tam, alin, campos, subs))
 }

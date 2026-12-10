@@ -94,6 +94,8 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
         deltas: HashMap::new(),
         indirectos: Vec::new(),
         elementos: Vec::new(),
+        sumas: Default::default(),
+        bases_virtuales: Default::default(),
         actual: None,
     };
     if op.desplazamientos {

@@ -52,7 +52,8 @@ pub mod tipo {
     /// Constantes: {u32 n, n × {u32 índice, u32 tipo (MTLDataType), bytes valor}}. Respuesta vacía.
     pub const PIPELINE_RENDER: u32 = 11;
     /// driver → servidor: forma de un argument buffer (newArgumentEncoderWithBufferIndex:) {u32 biblioteca, texto
-    /// función, u32 índice de buffer}. Respuesta: {u32 tamaño, u32 alineación, u32 n, n × {u32 id, u32 desplazamiento,
+    /// función, u32 índice de buffer, [u32 n, n × u32 id]} (la lista opcional, para uno anidado
+    /// (newArgumentEncoderForBufferAtIndex:): los ids de los campos de buffer que se siguen desde el argumento). Respuesta: {u32 tamaño, u32 alineación, u32 n, n × {u32 id, u32 desplazamiento,
     /// u32 tamaño, u32 elementos (0 si no es un arreglo), u32 clase (0 dato, 1 textura, 2 sampler, 3 buffer, 4 otro)}};
     /// n = 0 si la función no recibe un argument buffer ahí.
     ///
