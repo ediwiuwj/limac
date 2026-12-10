@@ -52,6 +52,8 @@ struct BufferCompartido {
 }
 
 struct Pipeline {
+    /// nombre de la función de Metal (para la traza de TAHOE_GPU_TRAZA)
+    nombre: String,
     traduccion: spirv::Traduccion,
     /// uno por tamaño de grupo (constantes de especialización 0-2)
     por_grupo: HashMap<[u32; 3], PipelineComputo>,
@@ -94,6 +96,8 @@ struct TexturaServidor {
 
 /// Pipeline de render: las dos etapas traducidas y su descripción; uno de Vulkan por topología.
 struct Render {
+    /// funciones de Metal vertex y fragment (para la traza de TAHOE_GPU_TRAZA)
+    nombre: String,
     v: spirv::Traduccion,
     f: Option<spirv::Traduccion>,
     atributos: Vec<Atributo>,
@@ -317,7 +321,7 @@ impl Cliente {
                 let mm = self.motor.lock().unwrap();
                 e.u32(32).u32(mm.gpu.props.limits.max_compute_work_group_invocations.min(1024)).u32(0);
                 drop(mm);
-                self.pipelines.insert(id, Pipeline { traduccion: t, por_grupo: HashMap::new(), desplazada, por_grupo_d: HashMap::new() });
+                self.pipelines.insert(id, Pipeline { nombre: func.clone(), traduccion: t, por_grupo: HashMap::new(), desplazada, por_grupo_d: HashMap::new() });
             }
             tipo::ARGUMENTOS => {
                 let (bib, func, indice) = (l.u32()?, l.texto()?, l.u32()?);
@@ -484,7 +488,7 @@ impl Cliente {
                 }
                 let desplazada = variantes.pop().and_then(|x| x.ok());
                 let (v, f) = variantes.pop().unwrap()?;
-                self.renders.insert(id, Render { v, f, atributos, enlaces_vertices, colores, por_topologia: HashMap::new(), desplazada, por_topologia_d: HashMap::new() });
+                self.renders.insert(id, Render { nombre: format!("{fv} + {ff}"), v, f, atributos, enlaces_vertices, colores, por_topologia: HashMap::new(), desplazada, por_topologia_d: HashMap::new() });
             }
             otro => return Err(io(format!("mensaje {otro} desconocido"))),
         }
@@ -631,6 +635,7 @@ impl Cliente {
                             p.por_grupo.insert(grupo, pc);
                         }
                         let p = &self.pipelines[&id];
+                        traza(|| format!("despacho {id} «{}» rejilla {rejilla:?} grupo {grupo:?} desplazar={desplazar}", p.nombre));
                         let indirectas = self.texturas_indirectas(&p.traduccion, &enl[2], &temporales)?;
                         for t in enl[2].texturas.values().chain(indirectas.iter().map(|(t, _)| t)) {
                             if let Some(tx) = self.texturas.get(t) {
@@ -986,7 +991,12 @@ impl Cliente {
                 deltas,
             });
         }
+        traza(|| {
+            let v: Vec<String> = dibujos.iter().zip(&desplazar).map(|(d, des)| format!("{} «{}»{}", d.est.pipeline.unwrap_or(0), d.est.pipeline.and_then(|id| self.renders.get(&id)).map(|r| r.nombre.as_str()).unwrap_or("?"), if *des { " (desplazada)" } else { "" })).collect();
+            format!("pase {w}x{h} con {} dibujos: {}", ds.len(), v.join(", "))
+        });
         m.pase_render(&cps, &ds)?;
+        traza(|| "pase terminado".into());
         for t in &escritas_ind {
             if let Some(tx) = self.texturas.get(t) {
                 Self::sincronizar(m, tx, false)?;
@@ -1001,6 +1011,15 @@ impl Cliente {
             }
         }
         Ok(())
+    }
+}
+
+/// Con TAHOE_GPU_TRAZA, escribe en stderr (el registro .gpu) lo que se va a ejecutar en la GPU, para saber qué shader
+/// estaba corriendo si el driver se cae.
+fn traza(f: impl FnOnce() -> String) {
+    static ACTIVA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ACTIVA.get_or_init(|| std::env::var_os("TAHOE_GPU_TRAZA").is_some()) {
+        eprintln!("tahoe-gpu: traza: {}", f());
     }
 }
 

@@ -85,6 +85,7 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
         set: op.set,
         bases: HashMap::new(),
         fijos: HashMap::new(),
+        manejadores: HashMap::new(),
         wg_size: None,
         t_bloque: None,
         tipos_textura: HashMap::new(),

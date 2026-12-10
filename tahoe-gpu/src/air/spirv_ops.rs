@@ -303,6 +303,11 @@ impl Tr<'_> {
             }
             Inst::Load { ptr, .. } => {
                 let p = self.tv(*ptr)?;
+                if let TV::Ptr(b, Off::C(c)) = &p {
+                    if let Some(h) = self.manejadores.get(&(*b, *c)) {
+                        return Ok(Some(h.clone()));
+                    }
+                }
                 if let (Type::Ptr(_), TV::Ptr(Base::Buf(i), o)) = (&m.types[ty], &p) {
                     if i & VIRTUAL == 0 {
                         return self.cargar_indirecto(*i, *o, *o).map(Some);
@@ -323,7 +328,14 @@ impl Tr<'_> {
                     _ => return Err("store en algo que no es memoria".into()),
                 };
                 let t = self.f.values[*val].ty;
-                let x = self.id(*val)?;
+                let v = self.tv(*val)?;
+                if matches!(v, TV::Tex(_) | TV::Smp(_)) {
+                    // una textura o un sampler no se escriben: se recuerda qué hay en ese sitio (ver `manejadores`)
+                    let Off::C(c) = off else { return Err(format!("textura o sampler guardado en un desplazamiento variable ({v:?})")) };
+                    self.manejadores.insert((base, c), v);
+                    return Ok(None);
+                }
+                let x = self.id_de(&v, t)?;
                 self.guardar(base, off, t, x)?;
                 return Ok(None);
             }

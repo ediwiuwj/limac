@@ -247,6 +247,10 @@ struct Tr<'a> {
     bases: HashMap<ValueId, Base>,
     /// Valores que son siempre la misma textura o sampler (phi/select con la textura nula): se resuelven sin variable.
     fijos: HashMap<ValueId, TV>,
+    /// Texturas y samplers guardados en memoria privada o de threadgroup (p. ej. un campo de un struct local de una
+    /// función visible ya enlazada): en SPIR-V no son datos que se puedan escribir, así que se recuerda qué hay en cada
+    /// sitio (base y desplazamiento constante) y una lectura de ese sitio da el mismo recurso.
+    manejadores: HashMap<(Base, i64), TV>,
     /// Tamaño del grupo de un kernel (constantes de especialización 0, 1 y 2).
     wg_size: Option<Word>,
     t_bloque: Option<Word>,
