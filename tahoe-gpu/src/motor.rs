@@ -524,10 +524,9 @@ impl Drop for Motor {
         // SAFETY: se espera a que la GPU termine antes de destruir.
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
-            for v in self.vacias.iter_mut() {
-                if let Some(t) = v.take() {
-                    t.destruir(self);
-                }
+            let vacias: Vec<Textura> = self.vacias.iter_mut().filter_map(|v| v.take()).collect();
+            for t in vacias {
+                t.destruir(self);
             }
             for (_, s) in self.constantes.get_mut().unwrap().drain() {
                 self.gpu.device.destroy_sampler(s, None);
