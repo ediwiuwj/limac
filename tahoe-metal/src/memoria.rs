@@ -43,7 +43,10 @@ pub(crate) fn contar(n: u64) {
     ASIGNADO.fetch_add(n, Ordering::Relaxed);
 }
 pub(crate) fn descontar(n: u64) {
-    let _ = ASIGNADO.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n)));
+    let mut v = ASIGNADO.load(Ordering::Relaxed);
+    while let Err(actual) = ASIGNADO.compare_exchange_weak(v, v.saturating_sub(n), Ordering::Relaxed, Ordering::Relaxed) {
+        v = actual;
+    }
 }
 
 /// Un recurso que sale de un heap: retiene el heap y se descuenta de él al soltarse.
