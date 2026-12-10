@@ -738,7 +738,17 @@ impl Cliente {
         let mut rec: HashMap<u32, Enlazado> = HashMap::new();
         for e in &t.enlaces {
             if let Some(i) = recurso_indice(&e.recurso).filter(|i| i & spirv::VIRTUAL != 0) {
-                rec.insert(e.binding, self.indirecto(t, en, temporales, i, &e.recurso)?);
+                // un arreglo enlaza todos sus elementos; los vacíos (sin textura o sampler) repiten uno que haya
+                let n = spirv::cuenta_de(t, e);
+                let hay = (0..n).find(|&k| self.indirecto(t, en, temporales, i, &e.recurso, k).is_ok());
+                for k in 0..n {
+                    let x = match self.indirecto(t, en, temporales, i, &e.recurso, k) {
+                        Ok(x) => x,
+                        Err(_) if n > 1 && hay.is_some() => self.indirecto(t, en, temporales, i, &e.recurso, hay.unwrap_or(0))?,
+                        Err(er) => return Err(er),
+                    };
+                    rec.insert(crate::motor::clave(e.binding, k), x);
+                }
                 continue;
             }
             let x = match &e.recurso {
@@ -775,8 +785,8 @@ impl Cliente {
 
     /// Un recurso de argument buffer (`spirv::Indirecto`): lo que diga el buffer en su sitio. Un puntero nulo a buffer
     /// se enlaza al propio argument buffer (el shader no debería leerlo).
-    fn indirecto<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], indice: u32, r: &spirv::Recurso) -> Res<Enlazado<'a>> {
-        let (h, propio, ind) = self.leer_indirecto(t, en, temporales, indice)?;
+    fn indirecto<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], indice: u32, r: &spirv::Recurso, elemento: u32) -> Res<Enlazado<'a>> {
+        let (h, propio, ind) = self.leer_indirecto(t, en, temporales, indice, elemento)?;
         Ok(match r {
             spirv::Recurso::Buffer { .. } => {
                 if h == 0 {
@@ -809,14 +819,20 @@ impl Cliente {
                 _ => continue,
             };
             if indice & spirv::VIRTUAL != 0 {
-                v.push((self.leer_indirecto(t, en, temporales, indice)?.0 as u32, escritura));
+                for k in 0..spirv::cuenta_de(t, e) {
+                    let h = self.leer_indirecto(t, en, temporales, indice, k)?.0 as u32;
+                    if self.texturas.contains_key(&h) && !v.contains(&(h, escritura)) {
+                        v.push((h, escritura));
+                    }
+                }
             }
         }
         Ok(v)
     }
 
-    /// Lo que hay en el argument buffer para el recurso `indice`, el propio argument buffer y su índice de Metal.
-    fn leer_indirecto<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], indice: u32) -> Res<(u64, &'a Buffer, u32)> {
+    /// Lo que hay en el argument buffer para el recurso `indice` (el elemento `elemento` si es un arreglo), el propio
+    /// argument buffer y su índice de Metal.
+    fn leer_indirecto<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], indice: u32, elemento: u32) -> Res<(u64, &'a Buffer, u32)> {
         let ind = t.indirectos.iter().find(|x| x.indice == indice).ok_or_else(|| format!("recurso indirecto {indice:x} desconocido"))?;
         let (ptr, len, off, propio) = match en.buffers.get(&ind.buffer) {
             Some(Origen::Temporal(k)) => (temporales[*k].ptr as *const u8, temporales[*k].len, 0u64, &temporales[*k]),
@@ -826,7 +842,7 @@ impl Cliente {
             }
             None => return Err(format!("falta el argument buffer {}", ind.buffer)),
         };
-        let pos = off as usize + ind.desplazamiento as usize;
+        let pos = off as usize + ind.desplazamiento as usize + 8 * elemento as usize;
         if pos + 8 > len {
             return Err(format!("argument buffer {}: el recurso en {pos} cae fuera ({len} bytes)", ind.buffer));
         }

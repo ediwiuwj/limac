@@ -93,6 +93,7 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
         ranuras: Vec::new(),
         deltas: HashMap::new(),
         indirectos: Vec::new(),
+        elementos: Vec::new(),
         actual: None,
     };
     if op.desplazamientos {
@@ -143,7 +144,7 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
     let varyings = t.varyings_out.clone();
     let atributos = t.atributos.clone();
     let desplazamientos = t.ranuras.clone();
-    let indirectos = t.indirectos.iter().enumerate().map(|(k, &(buffer, desplazamiento, _))| Indirecto { indice: VIRTUAL | k as u32, buffer, desplazamiento }).collect();
+    let indirectos = t.indirectos.iter().enumerate().map(|(k, &(buffer, desplazamiento, _, cuenta))| Indirecto { indice: VIRTUAL | k as u32, buffer, desplazamiento, cuenta }).collect();
     let spirv = t.b.module().assemble();
     Ok(Traduccion { spirv, etapa: e.etapa, enlaces, varyings, atributos, colores, bloques: reach, maquina_de_estados: reach > 1 && !estructurado, subgrupos: t.usa_subgrupos, desplazamientos, indirectos })
 }

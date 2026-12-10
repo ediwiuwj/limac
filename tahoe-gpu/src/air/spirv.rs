@@ -40,6 +40,9 @@ pub const BIND_DESTINO: u32 = 240;
 pub const BIND_INDIRECTO: u32 = 256;
 /// Marca de los índices de recurso que no son de Metal sino de un argument buffer (`Traduccion::indirectos`).
 pub const VIRTUAL: u32 = 0x8000_0000;
+/// Con `VIRTUAL`: un elemento de un arreglo de recursos de un argument buffer, elegido con un índice que solo se
+/// sabe al ejecutar. Solo vive dentro del traductor: se enlaza el arreglo entero (`Indirecto::cuenta`).
+const ELEMENTO: u32 = 0x4000_0000;
 
 /// Binding de un recurso: `base + índice` o, si el índice es de un argument buffer, el suyo.
 pub fn binding_de(base: u32, indice: u32, escritura: bool) -> u32 {
@@ -60,6 +63,17 @@ pub struct Indirecto {
     pub indice: u32,
     pub buffer: u32,
     pub desplazamiento: u32,
+    /// Elementos (un arreglo de recursos que el shader indexa al ejecutar: uno cada 8 bytes); 1 si es uno solo.
+    pub cuenta: u32,
+}
+
+/// Descriptores del binding de un enlace: los elementos de su arreglo de recursos, o 1.
+pub fn cuenta_de(t: &Traduccion, e: &Enlace) -> u32 {
+    let i = match e.recurso {
+        Recurso::Buffer { indice, .. } | Recurso::Textura { indice, .. } | Recurso::TexturaEscritura { indice, .. } | Recurso::Sampler { indice } => indice,
+        _ => return 1,
+    };
+    t.indirectos.iter().find(|x| x.indice == i).map_or(1, |x| x.cuenta.max(1))
 }
 
 /// Push constants de los desplazamientos de buffer sin alinear (`Opciones::desplazamientos`): dónde empieza, en
@@ -243,8 +257,10 @@ struct Tr<'a> {
     ranuras: Vec<u32>,
     /// Desplazamiento en palabras de cada buffer (leído en el bloque de entrada).
     deltas: HashMap<u32, Word>,
-    /// Recursos leídos de argument buffers: (buffer, desplazamiento, clase 0 textura, 1 sampler, 2 buffer).
-    indirectos: Vec<(u32, u32, u8)>,
+    /// Recursos leídos de argument buffers: (buffer, desplazamiento, clase 0 textura, 1 sampler, 2 buffer, elementos).
+    indirectos: Vec<(u32, u32, u8, u32)>,
+    /// Elementos de arreglos de recursos con índice dinámico (`ELEMENTO`): (índice del arreglo, índice del elemento).
+    elementos: Vec<(u32, Word)>,
     /// Valor de la instrucción que se está traduciendo.
     actual: Option<ValueId>,
 }
@@ -465,6 +481,10 @@ impl<'a> Tr<'a> {
     /// Variable de palabras de una base (la crea la primera vez).
     fn var_base(&mut self, b: Base) -> Res<(Word, StorageClass)> {
         match b {
+            Base::Buf(i) if i & ELEMENTO != 0 => {
+                let (arr, _) = self.elemento(i);
+                self.var_base(Base::Buf(arr))
+            }
             Base::Buf(i) => {
                 if let Some(&v) = self.buffers.get(&i) {
                     return Ok((v, StorageClass::StorageBuffer));
@@ -482,6 +502,7 @@ impl<'a> Tr<'a> {
                         st
                     }
                 };
+                let st = self.arreglo_de(i, st);
                 let pt = self.ptr_t(StorageClass::StorageBuffer, st);
                 let v = self.var_global(pt, StorageClass::StorageBuffer, None);
                 self.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(self.set)]);
@@ -543,6 +564,25 @@ impl<'a> Tr<'a> {
         }
     }
 
+    /// (índice del arreglo, índice del elemento) de un elemento con índice dinámico.
+    fn elemento(&self, i: u32) -> (u32, Word) {
+        self.elementos[(i & !(VIRTUAL | ELEMENTO)) as usize]
+    }
+
+    /// El tipo `t`, o un arreglo de `t` si el recurso `i` es un arreglo de un argument buffer.
+    fn arreglo_de(&mut self, i: u32, t: Word) -> Word {
+        if i & VIRTUAL == 0 {
+            return t;
+        }
+        match self.indirectos.get((i & !VIRTUAL) as usize) {
+            Some(&(_, _, _, n)) if n > 1 => {
+                let n = self.cu(n);
+                self.b.type_array(t, n)
+            }
+            _ => t,
+        }
+    }
+
     fn off_mas(&mut self, o: Off, n: i64) -> Off {
         match o {
             Off::C(c) => Off::C(c + n),
@@ -579,7 +619,16 @@ impl<'a> Tr<'a> {
             }
         }
         let pt = self.ptr_t(sc, self.t_u32);
-        let p = if sc == StorageClass::StorageBuffer {
+        let p = if let Base::Buf(i) = b.clone() {
+            let cero = self.cu(0);
+            if i & ELEMENTO != 0 {
+                let (_, e) = self.elemento(i);
+                self.capacidades.push(Capability::StorageBufferArrayDynamicIndexing);
+                self.b.access_chain(pt, None, var, [e, cero, idx]).unwrap()
+            } else {
+                self.b.access_chain(pt, None, var, [cero, idx]).unwrap()
+            }
+        } else if sc == StorageClass::StorageBuffer {
             let cero = self.cu(0);
             self.b.access_chain(pt, None, var, [cero, idx]).unwrap()
         } else {
@@ -683,6 +732,7 @@ impl<'a> Tr<'a> {
             return Ok(());
         }
         if let Base::Buf(i) = b {
+            let i = if i & ELEMENTO != 0 { self.elemento(i).0 } else { i };
             if !self.buffers_escritos.contains(&i) {
                 self.buffers_escritos.push(i);
             }

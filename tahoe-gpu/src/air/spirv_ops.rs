@@ -1247,9 +1247,16 @@ impl Tr<'_> {
     // ------------------------------------------------------------ texturas
 
     /// Variable de una textura: (variable, tipo de imagen). `escritura`: imagen de almacenamiento.
-    fn var_textura(&mut self, idx: u32, escritura: bool, forma: Forma, muestra: Word) -> Word {
-        if let Some(&(v, _)) = self.texturas.get(&(idx, escritura)) {
-            return v;
+    fn var_textura(&mut self, idx: u32, escritura: bool, forma: Forma, muestra: Word) -> (Word, Word) {
+        if idx & ELEMENTO != 0 {
+            let (arr, e) = self.elemento(idx);
+            let (v, it) = self.var_textura(arr, escritura, forma, muestra);
+            self.capacidades.push(if escritura { Capability::StorageImageArrayDynamicIndexing } else { Capability::SampledImageArrayDynamicIndexing });
+            let pt = self.ptr_t(StorageClass::UniformConstant, it);
+            return (self.b.access_chain(pt, None, v, [e]).unwrap(), it);
+        }
+        if let Some(&x) = self.texturas.get(&(idx, escritura)) {
+            return x;
         }
         let Forma { dim, arreglo, ms } = forma;
         match (dim, escritura) {
@@ -1263,7 +1270,8 @@ impl Tr<'_> {
             self.capacidades.push(Capability::StorageImageMultisample);
         }
         let it = self.b.type_image(muestra, dim, 0, arreglo as u32, ms as u32, if escritura { 2 } else { 1 }, ImageFormat::Unknown, None);
-        let pt = self.ptr_t(StorageClass::UniformConstant, it);
+        let at = self.arreglo_de(idx, it);
+        let pt = self.ptr_t(StorageClass::UniformConstant, at);
         let v = self.var_global(pt, StorageClass::UniformConstant, None);
         self.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(self.set)]);
         let binding = binding_de(if escritura { BIND_TEXTURA_ESCRITURA } else { BIND_TEXTURA }, idx, escritura);
@@ -1275,14 +1283,18 @@ impl Tr<'_> {
         self.texturas.insert((idx, escritura), (v, it));
         let recurso = if escritura { Recurso::TexturaEscritura { indice: idx, dim, arreglo } } else { Recurso::Textura { indice: idx, dim, arreglo } };
         self.enlaces.push(Enlace { binding, recurso });
-        v
+        (v, it)
     }
 
     fn var_sampler(&mut self, s: Smp) -> Res<Word> {
         if let Some(&v) = self.samplers.get(&s) {
             return Ok(v);
         }
-        let pt = self.ptr_t(StorageClass::UniformConstant, self.t_sampler);
+        let at = match s {
+            Smp::Arg(i) => self.arreglo_de(i, self.t_sampler),
+            _ => self.t_sampler,
+        };
+        let pt = self.ptr_t(StorageClass::UniformConstant, at);
         let v = self.var_global(pt, StorageClass::UniformConstant, None);
         self.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(self.set)]);
         let (binding, recurso) = match s {
@@ -1337,7 +1349,6 @@ impl Tr<'_> {
     /// un buffer). El shader no lo lee de la memoria salvo el desplazamiento de un buffer: el servidor enlaza lo que
     /// diga el buffer en el binding del recurso (ver `Indirecto`).
     fn cargar_indirecto(&mut self, buf: u32, o: Off) -> Res<TV> {
-        let Off::C(c) = o else { return Err(format!("recurso del argument buffer {buf} con índice dinámico (arreglo de recursos)")) };
         let v = self.actual.ok_or("load sin valor")?;
         let mut clase = 2u8;
         'usos: for bb in &self.f.blocks {
@@ -1356,21 +1367,49 @@ impl Tr<'_> {
                 }
             }
         }
-        let c = u32::try_from(c).map_err(|_| "desplazamiento negativo en un argument buffer")?;
-        let k = match self.indirectos.iter().position(|x| *x == (buf, c, clase)) {
+        // índice dinámico: un arreglo de recursos del argument buffer (de su `air.struct_type_info`); el elemento es
+        // (desplazamiento - inicio del arreglo) / 8
+        let (c, cuenta, elemento) = match o {
+            Off::C(c) => (u32::try_from(c).map_err(|_| "desplazamiento negativo en un argument buffer")?, 1, None),
+            Off::Id(w) => {
+                let quiere = [1, 2, 3][clase as usize];
+                let campos = crate::air::campos_argumentos(self.m, self.ent, buf).map(|x| x.2).unwrap_or_default();
+                let mut cand = campos.iter().filter(|f| f.cuenta > 1 && f.clase == quiere);
+                let (Some(f), None) = (cand.next(), cand.next()) else {
+                    return Err(format!("recurso del argument buffer {buf} con índice dinámico: no se sabe de qué arreglo es"));
+                };
+                let (inicio, cuenta) = (f.desplazamiento, f.cuenta);
+                let ci = self.cu(inicio);
+                let rel = self.b.i_sub(self.t_u32, None, w, ci).unwrap();
+                let tres = self.cu(3);
+                let e = self.b.shift_right_logical(self.t_u32, None, rel, tres).unwrap();
+                (inicio, cuenta, Some((e, w)))
+            }
+        };
+        let k = match self.indirectos.iter().position(|x| *x == (buf, c, clase, cuenta)) {
             Some(k) => k,
             None => {
-                self.indirectos.push((buf, c, clase));
+                self.indirectos.push((buf, c, clase, cuenta));
                 self.indirectos.len() - 1
             }
         } as u32;
-        let idx = VIRTUAL | k;
+        let idx = match elemento {
+            None => VIRTUAL | k,
+            Some((e, _)) => {
+                self.elementos.push((VIRTUAL | k, e));
+                VIRTUAL | ELEMENTO | (self.elementos.len() - 1) as u32
+            }
+        };
         Ok(match clase {
             0 => TV::Tex(idx),
             1 => TV::Smp(Smp::Arg(idx)),
             _ => {
                 // el desplazamiento del buffer va en los 32 bits bajos de lo que hay en el argument buffer
-                let (p, _) = self.palabra(Base::Buf(buf), Off::C(c as i64))?;
+                let o = match elemento {
+                    Some((_, w)) => Off::Id(w),
+                    None => Off::C(c as i64),
+                };
+                let (p, _) = self.palabra(Base::Buf(buf), o)?;
                 let w = self.b.load(self.t_u32, None, p, None, []).unwrap();
                 TV::Ptr(Base::Buf(idx), Off::Id(w))
             }
@@ -1383,7 +1422,16 @@ impl Tr<'_> {
             TV::Ptr(Base::Glob(g), _) => Smp::Fijo(g),
             o => return Err(format!("sampler desconocido: {o:?}")),
         };
-        let sv = self.var_sampler(smp)?;
+        let sv = match smp {
+            Smp::Arg(i) if i & ELEMENTO != 0 => {
+                let (arr, e) = self.elemento(i);
+                let v = self.var_sampler(Smp::Arg(arr))?;
+                self.capacidades.push(Capability::SampledImageArrayDynamicIndexing);
+                let pt = self.ptr_t(StorageClass::UniformConstant, self.t_sampler);
+                self.b.access_chain(pt, None, v, [e]).unwrap()
+            }
+            _ => self.var_sampler(smp)?,
+        };
         Ok(self.b.load(self.t_sampler, None, sv, None, []).unwrap())
     }
 
@@ -1482,8 +1530,7 @@ impl Tr<'_> {
             Ok(Some(c))
         };
         if base.starts_with("write_texture") {
-            let v = self.var_textura(tex_idx, true, forma, muestra);
-            let (_, it) = self.texturas[&(tex_idx, true)];
+            let (v, it) = self.var_textura(tex_idx, true, forma, muestra);
             let img = self.b.load(it, None, v, None, []).unwrap();
             let mut k = 2;
             let capa = capa_entera(self, &mut k)?;
@@ -1492,8 +1539,7 @@ impl Tr<'_> {
             self.b.image_write(img, coord, texel, None, []).unwrap();
             return Ok(None);
         }
-        let v = self.var_textura(tex_idx, false, forma, muestra);
-        let (_, it) = self.texturas[&(tex_idx, false)];
+        let (v, it) = self.var_textura(tex_idx, false, forma, muestra);
         let img = self.b.load(it, None, v, None, []).unwrap();
         if let Some(q) = ["get_width", "get_height", "get_depth", "get_array_size"].iter().find(|q| base.starts_with(**q)) {
             let n = match dim { Dim::Dim1D => 1, Dim::Dim3D => 3, _ => 2 } + arreglo as u32;

@@ -103,6 +103,9 @@ impl Gpu {
             wide_lines: tiene.wide_lines,
             // el traductor declara SampledImageArrayDynamicIndexing en todos los shaders
             shader_sampled_image_array_dynamic_indexing: tiene.shader_sampled_image_array_dynamic_indexing,
+            // arreglos de recursos de argument buffers con índice dinámico
+            shader_storage_image_array_dynamic_indexing: tiene.shader_storage_image_array_dynamic_indexing,
+            shader_storage_buffer_array_dynamic_indexing: tiene.shader_storage_buffer_array_dynamic_indexing,
             ..Default::default()
         };
         let mut demote = vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures::default().shader_demote_to_helper_invocation(want_demote);

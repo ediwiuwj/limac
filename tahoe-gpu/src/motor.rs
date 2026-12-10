@@ -70,10 +70,16 @@ pub struct PipelineComputo {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
-    enlaces: Vec<(u32, vk::DescriptorType)>,
+    enlaces: Vec<(u32, vk::DescriptorType, u32)>,
 }
 
-/// Lo que se enlaza en un despacho, por binding.
+/// Clave de `recursos` del elemento `i` de un binding (los arreglos de recursos de argument buffers; el 0 es el
+/// binding solo).
+pub fn clave(b: u32, i: u32) -> u32 {
+    b | (i << 16)
+}
+
+/// Lo que se enlaza en un despacho, por binding (`clave`).
 pub enum Enlazado<'a> {
     Buffer(&'a Buffer),
     /// buffer desde un desplazamiento (setBuffer:offset:atIndex:); alineado a minStorageBufferOffsetAlignment
@@ -407,9 +413,9 @@ impl Motor {
 
     pub fn pipeline_computo(&self, t: &Traduccion, grupo: [u32; 3]) -> Res<PipelineComputo> {
         let d = &self.gpu.device;
-        let enlaces: Vec<(u32, vk::DescriptorType)> = t.enlaces.iter().map(|e| (e.binding, tipo_descriptor(&e.recurso))).collect();
+        let enlaces: Vec<(u32, vk::DescriptorType, u32)> = t.enlaces.iter().map(|e| (e.binding, tipo_descriptor(&e.recurso), crate::air::spirv::cuenta_de(t, e))).collect();
         let binds: Vec<vk::DescriptorSetLayoutBinding> =
-            enlaces.iter().map(|&(b, ty)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
+            enlaces.iter().map(|&(b, ty, n)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
         // SAFETY: objetos de este dispositivo; el SPIR-V viene del traductor (validado con spirv-val en las pruebas).
         unsafe {
             let set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None).map_err(err("dsl"))?;
@@ -443,8 +449,8 @@ impl Motor {
         // SAFETY: objetos de este dispositivo; los recursos viven durante la llamada (se espera al final).
         unsafe {
             let mut tam: HashMap<vk::DescriptorType, u32> = HashMap::new();
-            for &(_, t) in &p.enlaces {
-                *tam.entry(t).or_default() += 1;
+            for &(_, t, n) in &p.enlaces {
+                *tam.entry(t).or_default() += n;
             }
             let sizes: Vec<vk::DescriptorPoolSize> = tam.iter().map(|(&t, &n)| vk::DescriptorPoolSize::default().ty(t).descriptor_count(n)).collect();
             let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(if sizes.is_empty() { &[vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 1 }] } else { &sizes }), None).map_err(err("pool"))?;
@@ -452,25 +458,27 @@ impl Motor {
             let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&sls)).map_err(err("set"))?[0];
             let mut binfos = Vec::new();
             let mut iinfos = Vec::new();
-            for &(b, ty) in &p.enlaces {
-                match recursos.get(&b) {
-                    Some(Enlazado::Buffer(buf)) => binfos.push((b, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).range(vk::WHOLE_SIZE))),
-                    Some(Enlazado::BufferDesde(buf, off)) => binfos.push((b, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(*off).range(vk::WHOLE_SIZE))),
-                    Some(Enlazado::Textura(t)) => iinfos.push((b, ty, vk::DescriptorImageInfo::default().image_view(t.vista).image_layout(vk::ImageLayout::GENERAL))),
-                    Some(Enlazado::Sampler(s)) => iinfos.push((b, ty, vk::DescriptorImageInfo::default().sampler(*s))),
-                    Some(Enlazado::Destino(_)) => {
-                        d.destroy_descriptor_pool(pool, None);
-                        return Err(format!("binding {b}: color de destino en un kernel"));
+            for &(b, ty, n) in &p.enlaces {
+                for i in 0..n {
+                    match recursos.get(&crate::motor::clave(b, i)) {
+                        Some(Enlazado::Buffer(buf)) => binfos.push((b, i, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).range(vk::WHOLE_SIZE))),
+                        Some(Enlazado::BufferDesde(buf, off)) => binfos.push((b, i, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(*off).range(vk::WHOLE_SIZE))),
+                        Some(Enlazado::Textura(t)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(t.vista).image_layout(vk::ImageLayout::GENERAL))),
+                        Some(Enlazado::Sampler(s)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().sampler(*s))),
+                        Some(Enlazado::Destino(_)) => {
+                            d.destroy_descriptor_pool(pool, None);
+                            return Err(format!("binding {b}: color de destino en un kernel"));
+                        }
+                        None => return Err(format!("falta el recurso del binding {b}")),
                     }
-                    None => return Err(format!("falta el recurso del binding {b}")),
                 }
             }
             let mut writes = Vec::new();
-            for (b, ty, info) in &binfos {
-                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*b).descriptor_type(*ty).buffer_info(std::slice::from_ref(info)));
+            for (b, i, ty, info) in &binfos {
+                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*b).dst_array_element(*i).descriptor_type(*ty).buffer_info(std::slice::from_ref(info)));
             }
-            for (b, ty, info) in &iinfos {
-                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*b).descriptor_type(*ty).image_info(std::slice::from_ref(info)));
+            for (b, i, ty, info) in &iinfos {
+                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*b).dst_array_element(*i).descriptor_type(*ty).image_info(std::slice::from_ref(info)));
             }
             d.update_descriptor_sets(&writes, &[]);
             let grupos = [grid[0].div_ceil(grupo[0]), grid[1].div_ceil(grupo[1]), grid[2].div_ceil(grupo[2])];

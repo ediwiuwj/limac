@@ -246,9 +246,11 @@ extern "C-unwind" fn fun_encoder(this: Id, _cmd: Sel, indice: u64) -> Id {
         let (tam, alin, n) = (l.u32()?, l.u32()?, l.u32()?);
         let mut campos = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            let (id, off, t, cu, _clase) = (l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?);
+            let (id, off, t, cu, clase) = (l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?);
             let n = cu.max(1) as u64;
-            campos.push(Campo { id: id as u64, off: off as u64, elem: t as u64 / n, n });
+            // textura, sampler o buffer: 8 bytes cada elemento; un dato, su tamaño entre los elementos
+            let elem = if (1..=3).contains(&clase) { 8 } else { t as u64 / n };
+            campos.push(Campo { id: id as u64, off: off as u64, elem, n });
         }
         Ok((tam as u64, alin as u64, campos))
     };

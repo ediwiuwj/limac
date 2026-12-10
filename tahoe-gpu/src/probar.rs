@@ -128,9 +128,12 @@ pub fn probar(a: Vec<String>) -> Res<()> {
     for ind in &t.indirectos {
         let es_tex = t.enlaces.iter().any(|x| matches!(x.recurso, Recurso::Textura { indice, .. } | Recurso::TexturaEscritura { indice, .. } if indice == ind.indice));
         let region = if es_tex { Some(1000 + ind.indice as u64) } else { orden.iter().position(|&b| b == ind.indice).map(|p| p as u64) };
-        let h = region.map(|r| (r + 1) << 32 | if es_tex { 0 } else { (desp - base as usize) as u64 }).unwrap_or(0);
-        let pos = desp + ind.desplazamiento as usize;
-        buffers[&ind.buffer].bytes()[pos..pos + 8].copy_from_slice(&h.to_le_bytes());
+        // en un arreglo, todos los elementos son el mismo recurso; los de buffer, 16 bytes más adelante cada uno
+        for k in 0..ind.cuenta.max(1) as usize {
+            let h = region.map(|r| (r + 1) << 32 | if es_tex { 0 } else { (desp - base as usize + 16 * k) as u64 }).unwrap_or(0);
+            let pos = desp + ind.desplazamiento as usize + 8 * k;
+            buffers[&ind.buffer].bytes()[pos..pos + 8].copy_from_slice(&h.to_le_bytes());
+        }
     }
     // copias para la CPU (antes de que la GPU escriba)
     let mut mem_cpu: HashMap<u32, Vec<u8>> = buffers.iter().map(|(&k, b)| (k, b.bytes()[desp..desp + BUF].to_vec())).collect();
@@ -142,6 +145,17 @@ pub fn probar(a: Vec<String>) -> Res<()> {
             Recurso::Textura { indice, .. } | Recurso::TexturaEscritura { indice, .. } => Enlazado::Textura(&texturas[indice]),
             _ => Enlazado::Sampler(samplers[&en.binding]),
         };
+        for k in 1..air::spirv::cuenta_de(&t, en) {
+            let y = match &x {
+                // cada elemento de un arreglo de buffers, 256 bytes más adelante (y la CPU lo lee ahí)
+                Enlazado::Buffer(b) => Enlazado::BufferDesde(b, 256 * k as u64),
+                Enlazado::BufferDesde(b, o) => Enlazado::BufferDesde(b, *o + 256 * k as u64),
+                Enlazado::Textura(tx) => Enlazado::Textura(tx),
+                Enlazado::Sampler(sm) => Enlazado::Sampler(*sm),
+                Enlazado::Destino(c) => Enlazado::Destino(*c),
+            };
+            rec.insert(crate::motor::clave(en.binding, k), y);
+        }
         rec.insert(en.binding, x);
     }
     // sin argumentos que distingan a los hilos, el kernel es para un solo hilo (si no, todos harían lo mismo a la vez)
@@ -153,9 +167,13 @@ pub fn probar(a: Vec<String>) -> Res<()> {
     let t0 = std::time::Instant::now();
     let mut memoria = Memoria::nueva(&m);
     for ind in &t.indirectos {
-        let pos = ind.desplazamiento as usize;
-        if let Some(b) = mem_cpu.get_mut(&ind.buffer) {
-            b[pos..pos + 4].fill(0); // en la CPU cada región empieza en su sitio
+        for k in 0..ind.cuenta.max(1) as usize {
+            let pos = ind.desplazamiento as usize + 8 * k;
+            if let Some(b) = mem_cpu.get_mut(&ind.buffer) {
+                // en la CPU cada región empieza en su sitio
+                let es_tex = b[pos..pos + 4] == [0; 4];
+                b[pos..pos + 4].copy_from_slice(&(if es_tex { 0 } else { 272 * k as u32 }).to_le_bytes());
+            }
         }
     }
     let orden_buf = orden;

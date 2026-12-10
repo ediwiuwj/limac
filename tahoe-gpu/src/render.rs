@@ -77,7 +77,7 @@ pub struct PipelineRender {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     sets: [vk::DescriptorSetLayout; 2],
-    enlaces: [Vec<(u32, vk::DescriptorType)>; 2],
+    enlaces: [Vec<(u32, vk::DescriptorType, u32)>; 2],
     pase: vk::RenderPass,
     /// La variante con desplazamientos de buffer: push constants de vertex (0..64) y fragment (64..128).
     empuje: bool,
@@ -172,13 +172,13 @@ impl Motor {
         // SAFETY: objetos de este dispositivo; el SPIR-V viene del traductor.
         unsafe {
             let mut sets = [vk::DescriptorSetLayout::null(); 2];
-            let mut enlaces: [Vec<(u32, vk::DescriptorType)>; 2] = [Vec::new(), Vec::new()];
+            let mut enlaces: [Vec<(u32, vk::DescriptorType, u32)>; 2] = [Vec::new(), Vec::new()];
             for k in 0..2 {
                 if let Some(t) = etapas[k] {
-                    enlaces[k] = t.enlaces.iter().map(|e| (e.binding, tipo_descriptor(&e.recurso))).collect();
+                    enlaces[k] = t.enlaces.iter().map(|e| (e.binding, tipo_descriptor(&e.recurso), crate::air::spirv::cuenta_de(t, e))).collect();
                 }
                 let binds: Vec<vk::DescriptorSetLayoutBinding> =
-                    enlaces[k].iter().map(|&(b, ty)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(1).stage_flags(flags[k])).collect();
+                    enlaces[k].iter().map(|&(b, ty, n)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(flags[k])).collect();
                 sets[k] = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None).map_err(err("dsl"))?;
             }
             let empuje = etapas.iter().flatten().any(|t| !t.desplazamientos.is_empty());
@@ -289,7 +289,7 @@ impl Motor {
             let mut tam: HashMap<vk::DescriptorType, u32> = HashMap::new();
             for dib in dibujos {
                 for e in dib.pipeline.enlaces.iter().flatten() {
-                    *tam.entry(e.1).or_default() += 1;
+                    *tam.entry(e.1).or_default() += e.2;
                 }
             }
             let sizes: Vec<vk::DescriptorPoolSize> = tam.iter().map(|(&t, &n)| vk::DescriptorPoolSize::default().ty(t).descriptor_count(n)).collect();
@@ -305,30 +305,32 @@ impl Motor {
                 for k in 0..2 {
                     let mut binfos = Vec::new();
                     let mut iinfos = Vec::new();
-                    for &(b, ty) in &dib.pipeline.enlaces[k] {
-                        match dib.recursos[k].get(&b) {
-                            Some(Enlazado::Buffer(buf)) => binfos.push((b, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).range(vk::WHOLE_SIZE))),
-                            Some(Enlazado::BufferDesde(buf, off)) => binfos.push((b, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(*off).range(vk::WHOLE_SIZE))),
-                            Some(Enlazado::Textura(t)) => iinfos.push((b, ty, vk::DescriptorImageInfo::default().image_view(t.vista).image_layout(vk::ImageLayout::GENERAL))),
-                            Some(Enlazado::Sampler(s)) => iinfos.push((b, ty, vk::DescriptorImageInfo::default().sampler(*s))),
-                            Some(Enlazado::Destino(c)) if (*c as usize) < vistas.len() => iinfos.push((b, ty, vk::DescriptorImageInfo::default().image_view(vistas[*c as usize]).image_layout(vk::ImageLayout::GENERAL))),
-                            Some(Enlazado::Destino(_)) | None => {
-                                d.destroy_descriptor_pool(pool, None);
-                                d.destroy_framebuffer(fb, None);
-                                d.destroy_render_pass(pase, None);
-                                for v in &vistas {
-                                    d.destroy_image_view(*v, None);
+                    for &(b, ty, n) in &dib.pipeline.enlaces[k] {
+                        for i in 0..n {
+                            match dib.recursos[k].get(&crate::motor::clave(b, i)) {
+                                Some(Enlazado::Buffer(buf)) => binfos.push((b, i, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).range(vk::WHOLE_SIZE))),
+                                Some(Enlazado::BufferDesde(buf, off)) => binfos.push((b, i, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(*off).range(vk::WHOLE_SIZE))),
+                                Some(Enlazado::Textura(t)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(t.vista).image_layout(vk::ImageLayout::GENERAL))),
+                                Some(Enlazado::Sampler(s)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().sampler(*s))),
+                                Some(Enlazado::Destino(c)) if (*c as usize) < vistas.len() => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(vistas[*c as usize]).image_layout(vk::ImageLayout::GENERAL))),
+                                Some(Enlazado::Destino(_)) | None => {
+                                    d.destroy_descriptor_pool(pool, None);
+                                    d.destroy_framebuffer(fb, None);
+                                    d.destroy_render_pass(pase, None);
+                                    for v in &vistas {
+                                        d.destroy_image_view(*v, None);
+                                    }
+                                    return Err(format!("falta el recurso del binding {b} ({})", if k == 0 { "vertex" } else { "fragment" }));
                                 }
-                                return Err(format!("falta el recurso del binding {b} ({})", if k == 0 { "vertex" } else { "fragment" }));
                             }
                         }
                     }
                     let mut writes = Vec::new();
-                    for (b, ty, info) in &binfos {
-                        writes.push(vk::WriteDescriptorSet::default().dst_set(sets[k]).dst_binding(*b).descriptor_type(*ty).buffer_info(std::slice::from_ref(info)));
+                    for (b, i, ty, info) in &binfos {
+                        writes.push(vk::WriteDescriptorSet::default().dst_set(sets[k]).dst_binding(*b).dst_array_element(*i).descriptor_type(*ty).buffer_info(std::slice::from_ref(info)));
                     }
-                    for (b, ty, info) in &iinfos {
-                        writes.push(vk::WriteDescriptorSet::default().dst_set(sets[k]).dst_binding(*b).descriptor_type(*ty).image_info(std::slice::from_ref(info)));
+                    for (b, i, ty, info) in &iinfos {
+                        writes.push(vk::WriteDescriptorSet::default().dst_set(sets[k]).dst_binding(*b).dst_array_element(*i).descriptor_type(*ty).image_info(std::slice::from_ref(info)));
                     }
                     d.update_descriptor_sets(&writes, &[]);
                 }
