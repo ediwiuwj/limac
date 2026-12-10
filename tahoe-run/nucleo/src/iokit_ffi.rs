@@ -4736,6 +4736,14 @@ fn uc_iosurface(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
             0
         }
         0x13 | 0x1b | 0x39 | 0x2b | 0x29 => 0,
+        // IOSurfaceClientSetSurfaceNotify (asíncrona) / RemoveSurfaceNotify: registro del puerto al que el núcleo avisaría
+        // de cambios en las superficies. No hay avisos que mandar todavía: se acepta.
+        0x11 | 0x12 => 0,
+        // 0x28: IOSurfaceSharedEventAddEventListener (el MTLSharedEventListener de Metal registra ahí su puerto de
+        // notificaciones; con Unsupported, `[[MTLSharedEventListener alloc] init]` devuelve nil). Los avisos de los
+        // eventos de Metal los da tahoe-metal en la cola del oyente, así que basta con aceptarlo. 0x2d:
+        // Init/SetDetachModeCode; 0x3d: _IOSurfaceClientQueryTransactionList (5 escalares, sin salida).
+        0x28 | 0x2d | 0x3d => 0,
         0x14 => {
             if want_s >= 1 {
                 c.sout[0] = 0;
