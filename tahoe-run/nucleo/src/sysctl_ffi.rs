@@ -1318,7 +1318,7 @@ pub unsafe extern "C" fn bsd_sysctl(c: *mut Ctx) -> c_long {
                 Kind::Quad => {
                     let v = if matches!(
                         e.mib,
-                        [201, 0x7230] | [CTL_HW, 15] | [CTL_HW, 18] | [CTL_HW, 0x710d] | [CTL_HW, 0x710e]
+                        [201, 0x7230] | [CTL_HW, 15] | [CTL_HW, 23] | [CTL_HW, 0x710d] | [CTL_HW, 0x710e]
                     ) {
                         // SAFETY: `tsc_hz` se inicializa una vez al construir el commpage.
                         let hz = unsafe { crate::main_ffi::tsc_hz };

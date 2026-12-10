@@ -133,7 +133,7 @@ pub const TABLA: &[Entrada] = &[
     Entrada { name: b"hw.optional.avx2_0", mib: [CTL_HW, 0x710a], kind: Kind::Int, ival: 1, sval: b"" },
     Entrada { name: b"hw.optional.sse4_2", mib: [CTL_HW, 0x710b], kind: Kind::Int, ival: 1, sval: b"" },
     Entrada { name: b"hw.cpufrequency", mib: [CTL_HW, 15], kind: Kind::Quad, ival: 0, sval: b"" },
-    Entrada { name: b"hw.tbfrequency", mib: [CTL_HW, 18], kind: Kind::Quad, ival: 0, sval: b"" },
+    Entrada { name: b"hw.tbfrequency", mib: [CTL_HW, 23], kind: Kind::Quad, ival: 0, sval: b"" },
     Entrada { name: b"hw.packages", mib: [CTL_HW, 0x710c], kind: Kind::Int, ival: 1, sval: b"" },
     Entrada { name: b"hw.cpufrequency_max", mib: [CTL_HW, 0x710d], kind: Kind::Quad, ival: 0, sval: b"" },
     Entrada { name: b"hw.cpufrequency_min", mib: [CTL_HW, 0x710e], kind: Kind::Quad, ival: 0, sval: b"" },
@@ -614,6 +614,14 @@ fn parsear_hex_u32(s: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mibs_hw_fijos_como_xnu() {
+        // bsd/sys/sysctl.h de xnu-12377: HW_L1DCACHESIZE 18, HW_TB_FREQ 23.
+        let tb = buscar_por_nombre(b"hw.tbfrequency").expect("hw.tbfrequency");
+        assert_eq!(tb.mib, [CTL_HW, 23]);
+        assert!(buscar_por_mib(CTL_HW, 18).is_none());
+    }
 
     #[test]
     fn smbios_y_boot_session() {
