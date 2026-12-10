@@ -20,7 +20,9 @@ pub mod tipo {
     pub const LIBERAR: u32 = 3;
     /// driver → servidor: biblioteca {u32 id, bytes del metallib}. Respuesta: {u32 n, n × texto nombre de función}.
     pub const BIBLIOTECA: u32 = 4;
-    /// driver → servidor: pipeline de cómputo {u32 id, u32 biblioteca, texto función}. Respuesta: {u32 ancho SIMD,
+    /// driver → servidor: pipeline de cómputo {u32 id, u32 biblioteca, texto función, [u32 n, n × {u32 biblioteca,
+    /// texto función, constantes}]} (la lista opcional son las linkedFunctions, en su orden: la función k tiene el
+    /// número k+1 en una tabla de funciones visibles, que es un buffer {u32 n, u32 0, n × u64 número}). Respuesta: {u32 ancho SIMD,
     /// u32 máximo de hilos por grupo, u32 memoria de grupo estática}.
     pub const PIPELINE_COMPUTO: u32 = 5;
     /// driver → servidor: un command buffer {bytes órdenes (`orden::*`)}; se ejecuta entero. Respuesta: {u32 estado

@@ -10,6 +10,7 @@ pub mod clases;
 pub mod objc;
 pub mod argumentos;
 pub mod render;
+pub mod funciones;
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -315,6 +316,7 @@ extern "C" fn registrar() {
         clases::registrar();
         render::registrar(cls);
         argumentos::registrar(cls);
+        funciones::registrar(cls);
     }
     registro("TahoeMTLDevice registrada (madre _MTLDevice)");
 }

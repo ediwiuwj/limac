@@ -15,6 +15,12 @@ use ir::{Const, Md, Module, Type, ValueKind};
 /// Enlaza las funciones externas de `m` (`extern` de Metal, `<nombre>.MTL_VISIBLE_FN_REF`) con las funciones que el
 /// pipeline da para enlazar (`linkedFunctions`: nombre y módulo de cada una). Si una externa no tiene una enlazada con
 /// su nombre y el pipeline da una sola, se usa esa (las funciones «stitchable» suelen tener otro nombre).
+/// El orden de las funciones visibles (linkedFunctions del pipeline): el número de cada una en una tabla es 1 + su
+/// posición aquí. Una que no se pudo enlazar queda sin función (nunca se llama).
+pub fn fijar_visibles(m: &mut Module, nombres: &[String]) {
+    m.visibles = nombres.iter().map(|n| m.functions.iter().position(|f| !f.is_proto && f.name == *n).unwrap_or(usize::MAX)).collect();
+}
+
 pub fn enlazar_externas(m: &mut Module, enlazadas: &[(String, Module)]) -> Result<(), String> {
     let externas = m.externas();
     // con tablas de funciones visibles, el shader llama a las enlazadas sin nombrarlas
@@ -35,7 +41,8 @@ pub fn enlazar_externas(m: &mut Module, enlazadas: &[(String, Module)]) -> Resul
         faltan = m.enlazar(otro, &alias);
     }
     // el número de cada una es su posición en la lista (usize::MAX si no está)
-    m.visibles = enlazadas.iter().map(|(n, _)| m.functions.iter().position(|f| !f.is_proto && f.name == *n).unwrap_or(usize::MAX)).collect();
+    let nombres: Vec<String> = enlazadas.iter().map(|(n, _)| n.clone()).collect();
+    fijar_visibles(m, &nombres);
     if faltan.is_empty() {
         Ok(())
     } else {

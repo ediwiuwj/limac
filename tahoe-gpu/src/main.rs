@@ -139,7 +139,10 @@ fn traducir(a: Vec<String>) -> vk::Res<()> {
     let op = air::spirv::Opciones { desplazamientos: std::env::var_os("TAHOE_DESPLAZAMIENTOS").is_some(), ..Default::default() };
     if d.starts_with(&[0xde, 0xc0, 0x17, 0x0b]) || d.starts_with(b"BC") {
         // bitcode suelto: una función, a la carpeta si se da
-        let m = air::ir::leer(&d)?;
+        let mut m = air::ir::leer(&d)?;
+        // TAHOE_GPU_VISIBLES=f,g: las funciones (del mismo módulo) de las tablas de funciones visibles, como en `probar`
+        let visibles: Vec<String> = std::env::var("TAHOE_GPU_VISIBLES").unwrap_or_default().split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+        air::fijar_visibles(&mut m, &visibles);
         let e = air::entradas(&m).into_iter().next().ok_or("sin punto de entrada")?;
         let t = air::spirv::traducir(&m, &e, &op)?;
         let nombre = &m.functions[e.funcion].name;

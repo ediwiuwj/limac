@@ -497,6 +497,8 @@ extern "C-unwind" fn bib_funcion_descriptor(this: Id, cmd: Sel, desc: Id, error:
 
 pub struct PipelineRender {
     pub id: u32,
+    /// linkedFunctions del vertex y del fragment (biblioteca, nombre), en el orden de las tablas de funciones visibles
+    pub visibles: [Vec<(u32, String)>; 2],
     etiqueta: Id,
 }
 con_etiqueta!(PipelineRender);
@@ -536,6 +538,7 @@ fn nuevo_pipeline_render(d: Id, error: *mut Id) -> Id {
     limpiar_error(error);
     let id = nuevo_id();
     let mut e = Escritor::default();
+    let mut visibles: [Vec<(u32, String)>; 2] = Default::default();
     e.u32(id);
     // SAFETY: d es un MTLRenderPipelineDescriptor; sus subobjetos, los del protocolo.
     unsafe {
@@ -599,7 +602,7 @@ fn nuevo_pipeline_render(d: Id, error: *mut Id) -> Id {
         e.u32(objc::m0::<u64>(d, "depthAttachmentPixelFormat") as u32).u32(objc::m0::<u64>(d, "inputPrimitiveTopology") as u32);
         // funciones enlazadas (MTLLinkedFunctions: functions y privateFunctions) del vertex y del fragment: las que
         // resuelven las funciones externas de los shaders (`custom_fn.MTL_VISIBLE_FN_REF`)
-        for propiedad in ["vertexLinkedFunctions", "fragmentLinkedFunctions"] {
+        for (k, propiedad) in ["vertexLinkedFunctions", "fragmentLinkedFunctions"].into_iter().enumerate() {
             let mut fs: Vec<Id> = Vec::new();
             let lf: Id = if responde(d, propiedad) { objc::m0(d, propiedad) } else { std::ptr::null_mut() };
             if !lf.is_null() {
@@ -615,12 +618,13 @@ fn nuevo_pipeline_render(d: Id, error: *mut Id) -> Id {
             }
             e.u32(fs.len() as u32);
             for f in fs {
+                visibles[k].push(clases::nombre_funcion(f).unwrap_or((0, String::new())));
                 funcion(f, &mut e);
             }
         }
     }
     match pedir(tipo::PIPELINE_RENDER, &e.0) {
-        Ok(_) => crear(&clases_render().pipeline, PipelineRender { id, etiqueta: std::ptr::null_mut() }),
+        Ok(_) => crear(&clases_render().pipeline, PipelineRender { id, visibles, etiqueta: std::ptr::null_mut() }),
         Err(er) => {
             poner_error(error, &format!("pipeline de render: {er}"));
             std::ptr::null_mut()

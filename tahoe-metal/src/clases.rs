@@ -621,6 +621,8 @@ pub struct Pipeline {
     id: u32,
     ancho: u64,
     max_hilos: u64,
+    /// linkedFunctions en su orden (biblioteca, nombre): la k tiene el número k+1 en una tabla de funciones visibles
+    pub(crate) visibles: Vec<(u32, String)>,
     etiqueta: Id,
 }
 etiqueta_de!(Pipeline);
@@ -633,6 +635,17 @@ impl Drop for Pipeline {
 }
 
 pub fn nuevo_pipeline(funcion: Id, error: *mut Id) -> Id {
+    nuevo_pipeline_enlazado(funcion, &[], error)
+}
+
+/// Biblioteca y nombre de una función de este dispositivo.
+pub(crate) fn nombre_funcion(f: Id) -> Option<(u32, String)> {
+    let fs = estado::<Funcion>(f)?;
+    Some((estado::<Biblioteca>(fs.biblioteca).map(|b| b.id).unwrap_or(0), fs.nombre.clone()))
+}
+
+/// Pipeline de cómputo con sus linkedFunctions (en el orden de las tablas de funciones visibles).
+pub fn nuevo_pipeline_enlazado(funcion: Id, enlazadas: &[Id], error: *mut Id) -> Id {
     limpiar_error(error);
     let Some(f) = estado::<Funcion>(funcion) else {
         poner_error(error, "la función no es de este dispositivo");
@@ -642,12 +655,32 @@ pub fn nuevo_pipeline(funcion: Id, error: *mut Id) -> Id {
     let id = nuevo_id();
     let mut e = Escritor::default();
     e.u32(id).u32(b.id).texto(&f.nombre);
+    let mut visibles = Vec::new();
+    e.u32(enlazadas.len() as u32);
+    for &g in enlazadas {
+        match estado::<Funcion>(g) {
+            Some(gs) => {
+                let bib = estado::<Biblioteca>(gs.biblioteca).map(|b| b.id).unwrap_or(0);
+                e.u32(bib).texto(&gs.nombre);
+                if gs.constantes.is_empty() {
+                    e.u32(0);
+                } else {
+                    e.0.extend_from_slice(&gs.constantes);
+                }
+                visibles.push((bib, gs.nombre.clone()));
+            }
+            None => {
+                e.u32(0).texto("").u32(0);
+                visibles.push((0, String::new()));
+            }
+        }
+    }
     match pedir(tipo::PIPELINE_COMPUTO, &e.0) {
         Ok(r) => {
             let mut l = Lector::new(&r);
             let ancho = l.u32().unwrap_or(32) as u64;
             let max_hilos = l.u32().unwrap_or(256) as u64;
-            crear(&clases().pipeline, Pipeline { id, ancho, max_hilos, etiqueta: std::ptr::null_mut() })
+            crear(&clases().pipeline, Pipeline { id, ancho, max_hilos, visibles, etiqueta: std::ptr::null_mut() })
         }
         Err(er) => {
             poner_error(error, &format!("pipeline de {}: {er}", f.nombre));
