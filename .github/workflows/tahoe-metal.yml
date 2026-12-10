@@ -1,0 +1,36 @@
+name: tahoe-metal
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'tahoe-metal/**'
+      - '.github/workflows/tahoe-metal.yml'
+  push:
+    branches: [main, work]
+    paths:
+      - 'tahoe-metal/**'
+      - '.github/workflows/tahoe-metal.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  # El driver es un Mach-O (x86_64-apple-darwin): aquí solo se comprueba que compila (sin enlazar, no hacen falta las
+  # .tbd de macOS) y se prueba la lógica que no usa Objective-C.
+  comprobar-driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar toolchain Rust con destino macOS x86_64
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --target x86_64-apple-darwin
+          rustup default 1.98.0
+      - name: cargo check (driver y metalprobe)
+        working-directory: tahoe-metal
+        run: cargo check --release --bins --locked
+      - name: Pruebas de la lógica de memoria (heaps y eventos)
+        run: |
+          rustc --edition 2021 --test tahoe-metal/src/memoria_logica.rs -o /tmp/memoria_logica
+          /tmp/memoria_logica
