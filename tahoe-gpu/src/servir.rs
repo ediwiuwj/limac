@@ -321,11 +321,18 @@ impl Cliente {
             }
             tipo::ARGUMENTOS => {
                 let (bib, func, indice) = (l.u32()?, l.texto()?, l.u32()?);
+                // [opcional] la ruta de un argument buffer anidado: los ids de los campos de buffer que se siguen
+                let mut ruta = Vec::new();
+                if let Ok(n) = l.u32() {
+                    for _ in 0..n {
+                        ruta.push(l.u32()?);
+                    }
+                }
                 let datos = self.bibliotecas.get(&bib).ok_or_else(|| io(format!("biblioteca {bib} desconocida")))?;
                 let b = metallib::Biblioteca::leer(datos).map_err(io)?;
                 let f = b.funciones.iter().find(|f| f.nombre == func).ok_or_else(|| io(format!("la biblioteca no tiene «{func}»")))?;
                 let m = air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)?;
-                let forma = air::entradas(&m).first().and_then(|ent| air::campos_argumentos(&m, ent, indice));
+                let forma = air::entradas(&m).first().and_then(|ent| air::campos_argumentos_ruta(&m, ent, indice, &ruta));
                 let (tam, alin, campos) = forma.unwrap_or((0, 8, Vec::new()));
                 e.u32(tam).u32(alin).u32(campos.len() as u32);
                 for c in campos {
@@ -852,13 +859,25 @@ impl Cliente {
     /// argument buffer y su índice de Metal.
     fn leer_indirecto<'a>(&'a self, t: &spirv::Traduccion, en: &Enlaces, temporales: &'a [Buffer], indice: u32, elemento: u32) -> Res<(u64, &'a Buffer, u32)> {
         let ind = t.indirectos.iter().find(|x| x.indice == indice).ok_or_else(|| format!("recurso indirecto {indice:x} desconocido"))?;
-        let (ptr, len, off, propio) = match en.buffers.get(&ind.buffer) {
+        // argument buffer anidado: su buffer es el que da otro recurso indirecto (buffer << 32 | desplazamiento)
+        let anidado = if ind.buffer & spirv::VIRTUAL != 0 {
+            let h = self.leer_indirecto(t, en, temporales, ind.buffer, 0)?.0;
+            let b = (h >> 32) as u32;
+            let bc = self.buffers.get(&b).ok_or_else(|| format!("argument buffer anidado: buffer {b} desconocido"))?;
+            Some((bc.ptr as *const u8, bc.len, h as u32 as u64, bc.buf.as_ref().ok_or_else(|| format!("buffer {b} sin memoria de GPU"))?))
+        } else {
+            None
+        };
+        let (ptr, len, off, propio) = match anidado {
+            Some(x) => x,
+            None => match en.buffers.get(&ind.buffer) {
             Some(Origen::Temporal(k)) => (temporales[*k].ptr as *const u8, temporales[*k].len, 0u64, &temporales[*k]),
             Some(Origen::Buffer(b, off)) => {
                 let bc = self.buffers.get(b).ok_or_else(|| format!("buffer {b} desconocido"))?;
                 (bc.ptr as *const u8, bc.len, *off, bc.buf.as_ref().ok_or_else(|| format!("buffer {b} sin memoria de GPU"))?)
             }
             None => return Err(format!("falta el argument buffer {}", ind.buffer)),
+            },
         };
         let pos = off as usize + ind.desplazamiento as usize + 8 * elemento as usize;
         if pos + 8 > len {

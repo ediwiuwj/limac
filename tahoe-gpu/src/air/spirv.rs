@@ -263,6 +263,10 @@ struct Tr<'a> {
     indirectos: Vec<(u32, u32, u8, u32)>,
     /// Elementos de arreglos de recursos con índice dinámico (`ELEMENTO`): (índice del arreglo, índice del elemento).
     elementos: Vec<(u32, Word)>,
+    /// Desplazamientos que son otro más una constante (para reconocer un campo de un argument buffer anidado)
+    sumas: std::collections::HashMap<Word, (Word, i64)>,
+    /// Desplazamientos leídos de un argument buffer (los 32 bits bajos de un puntero): de qué recurso virtual son
+    bases_virtuales: std::collections::HashMap<Word, u32>,
     /// Valor de la instrucción que se está traduciendo.
     actual: Option<ValueId>,
 }
@@ -595,7 +599,10 @@ impl<'a> Tr<'a> {
                     return Off::Id(id);
                 }
                 let c = self.cu(n as u32);
-                Off::Id(self.b.i_add(self.t_u32, None, id, c).unwrap())
+                let r = self.b.i_add(self.t_u32, None, id, c).unwrap();
+                let (raiz, antes) = self.sumas.get(&id).copied().unwrap_or((id, 0));
+                self.sumas.insert(r, (raiz, antes + n));
+                Off::Id(r)
             }
         }
     }
