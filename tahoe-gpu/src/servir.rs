@@ -668,10 +668,7 @@ impl Cliente {
                     let s = en.samplers.get(indice).ok_or_else(|| format!("falta el sampler {indice}"))?;
                     Enlazado::Sampler(*self.samplers.get(s).ok_or_else(|| format!("sampler {s} desconocido"))?)
                 }
-                spirv::Recurso::SamplerFijo { .. } => {
-                    // TODO: decodificar el estado de 64 bits de los samplers constantes de Metal
-                    Enlazado::Sampler(m.sampler_fijo()?)
-                }
+                spirv::Recurso::SamplerFijo { estado } => Enlazado::Sampler(m.sampler_constante(*estado)?),
             };
             rec.insert(e.binding, x);
         }

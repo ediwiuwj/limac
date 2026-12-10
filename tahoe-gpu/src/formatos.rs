@@ -232,3 +232,181 @@ pub fn aspecto(f: vk::Format) -> vk::ImageAspectFlags {
         _ => vk::ImageAspectFlags::COLOR,
     }
 }
+
+/// Estado de un sampler constante del shader (`constexpr sampler` de MSL), ya en términos de Vulkan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplerConstante {
+    /// s, t, r
+    pub direccion: [vk::SamplerAddressMode; 3],
+    pub mag: vk::Filter,
+    pub min: vk::Filter,
+    /// None: sin mipmaps (solo el nivel 0)
+    pub mip: Option<vk::SamplerMipmapMode>,
+    pub normalizadas: bool,
+    /// None: sin comparación de profundidad
+    pub comparar: Option<vk::CompareOp>,
+    pub anisotropia: u32,
+    /// LOD mínimo y máximo
+    pub lod: [f32; 2],
+    pub sesgo: f32,
+    pub borde: vk::BorderColor,
+    /// 0 media ponderada, 1 mínimo, 2 máximo (VK_EXT_sampler_filter_minmax)
+    pub reduccion: u32,
+}
+
+/// Decodifica las palabras de un `constexpr sampler` de AIR: un `i64` (AIR 2.5/2.6) o `[2 x i64]` (AIR 2.7 y
+/// posteriores; en la forma de una palabra, `estado[1]` es 0). Disposición de los bits de la palabra 0:
+///
+/// | bits | campo |
+/// |---|---|
+/// | 0-2, 3-5, 6-8 | dirección s / t / r (0 sujetar a cero o al borde, 1 al borde, 2 repetir, 3 repetir en espejo) |
+/// | 9-10, 11-12, 13-14 | filtro mag / min (0 nearest, 1 linear, 2 bicúbico) y mip (0 ninguno, 1 nearest, 2 linear) |
+/// | 15 | coordenadas (0 normalizadas, 1 en píxeles) |
+/// | 16-19 | comparación (1 less ... 7 always, 8 never; 0 ninguna) |
+/// | 20-23 | anisotropía máxima − 1 |
+/// | 24-39, 40-55 | LOD mínimo / máximo (half) |
+/// | 56-57, 58-59 | color de borde (0 negro transparente, 1 negro, 2 blanco) / reducción |
+/// | 63 | se ignora (lo pone la forma de una palabra) |
+///
+/// La palabra 1 lleva el sesgo de LOD (half) en los bits 0-15. Un código desconocido no falla: se usa lo más
+/// parecido (bicúbico → lineal; dirección desconocida → sujetar al borde), para que el dibujo siga y lo diga el
+/// registro (`desconocidos`).
+pub fn sampler_constante(estado: [u64; 2]) -> (SamplerConstante, Vec<&'static str>) {
+    use crate::air::interp::f16_a_f32;
+    let [w, w1] = estado;
+    let campo = |desde: u32, mascara: u64| ((w >> desde) & mascara) as u32;
+    let mut desconocidos = Vec::new();
+    let borde = match campo(56, 0x3) {
+        1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+        0 => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        _ => {
+            desconocidos.push("color de borde");
+            vk::BorderColor::FLOAT_TRANSPARENT_BLACK
+        }
+    };
+    let mut dir = |desde: u32| match campo(desde, 0x7) {
+        // clamp_to_zero es el borde negro transparente; clamp_to_border, el color de borde
+        0 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+        1 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        2 => vk::SamplerAddressMode::REPEAT,
+        3 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        4 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        _ => {
+            desconocidos.push("dirección");
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        }
+    };
+    let direccion = [dir(0), dir(3), dir(6)];
+    let mut filtro = |desde: u32| match campo(desde, 0x3) {
+        0 => vk::Filter::NEAREST,
+        1 => vk::Filter::LINEAR,
+        2 => {
+            desconocidos.push("filtro bicúbico (se usa lineal)");
+            vk::Filter::LINEAR
+        }
+        _ => {
+            desconocidos.push("filtro");
+            vk::Filter::LINEAR
+        }
+    };
+    let (mag, min) = (filtro(9), filtro(11));
+    let mip = match campo(13, 0x3) {
+        0 => None,
+        1 => Some(vk::SamplerMipmapMode::NEAREST),
+        2 => Some(vk::SamplerMipmapMode::LINEAR),
+        _ => {
+            desconocidos.push("filtro de mipmaps");
+            None
+        }
+    };
+    let comparar = match campo(16, 0xf) {
+        1 => Some(vk::CompareOp::LESS),
+        2 => Some(vk::CompareOp::LESS_OR_EQUAL),
+        3 => Some(vk::CompareOp::GREATER),
+        4 => Some(vk::CompareOp::GREATER_OR_EQUAL),
+        5 => Some(vk::CompareOp::EQUAL),
+        6 => Some(vk::CompareOp::NOT_EQUAL),
+        7 => Some(vk::CompareOp::ALWAYS),
+        // never es también «sin comparación indicada»: solo cuenta en sample_compare, donde nunca pasa
+        0 | 8 => None,
+        _ => {
+            desconocidos.push("comparación");
+            None
+        }
+    };
+    let reduccion = campo(58, 0x3);
+    if reduccion == 3 {
+        desconocidos.push("reducción");
+    }
+    if (w >> 60) & 0x7 != 0 || w1 >> 16 != 0 {
+        desconocidos.push("bits reservados");
+    }
+    let lod = [f16_a_f32(campo(24, 0xffff) as u16), f16_a_f32(campo(40, 0xffff) as u16)];
+    let s = SamplerConstante {
+        direccion,
+        mag,
+        min,
+        mip,
+        normalizadas: campo(15, 0x1) == 0,
+        comparar,
+        anisotropia: campo(20, 0xf) + 1,
+        lod,
+        sesgo: f16_a_f32((w1 & 0xffff) as u16),
+        borde,
+        reduccion: reduccion.min(2),
+    };
+    (s, desconocidos)
+}
+
+#[cfg(test)]
+mod pruebas_sampler {
+    use super::*;
+
+    const LOD_MAX_HALF: u64 = 0x7bff; // 65504.0, el lod_max_clamp por omisión de MSL
+
+    #[test]
+    fn por_omision_de_msl() {
+        // constexpr sampler s; → nearest, clamp_to_edge, normalizadas, sin mipmaps, lod [0, 65504]
+        let w = 0b001_001_001 | (8 << 16) | (LOD_MAX_HALF << 40);
+        let (s, d) = sampler_constante([w, 0]);
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(s.direccion, [vk::SamplerAddressMode::CLAMP_TO_EDGE; 3]);
+        assert_eq!((s.mag, s.min, s.mip), (vk::Filter::NEAREST, vk::Filter::NEAREST, None));
+        assert!(s.normalizadas);
+        assert_eq!(s.comparar, None);
+        assert_eq!(s.anisotropia, 1);
+        assert_eq!(s.lod, [0.0, 65504.0]);
+    }
+
+    #[test]
+    fn lineal_repetir_y_mipmaps() {
+        let w = (2 | (3 << 3) | (1 << 6)) | (1 << 9) | (1 << 11) | (2 << 13) | (3 << 20) | (LOD_MAX_HALF << 40);
+        let (s, d) = sampler_constante([w, 0x3c00]); // sesgo 1.0
+        assert!(d.is_empty());
+        assert_eq!(s.direccion, [vk::SamplerAddressMode::REPEAT, vk::SamplerAddressMode::MIRRORED_REPEAT, vk::SamplerAddressMode::CLAMP_TO_EDGE]);
+        assert_eq!((s.mag, s.min, s.mip), (vk::Filter::LINEAR, vk::Filter::LINEAR, Some(vk::SamplerMipmapMode::LINEAR)));
+        assert_eq!(s.anisotropia, 4);
+        assert_eq!(s.sesgo, 1.0);
+    }
+
+    #[test]
+    fn pixeles_comparacion_y_borde() {
+        // coord::pixel, compare_func::less_equal, border_color::opaque_white con clamp_to_border, forma de una palabra
+        let w = (1 << 15) | (2 << 16) | (2 << 56) | (1 << 63);
+        let (s, d) = sampler_constante([w, 0]);
+        assert!(d.is_empty(), "{d:?}");
+        assert!(!s.normalizadas);
+        assert_eq!(s.comparar, Some(vk::CompareOp::LESS_OR_EQUAL));
+        assert_eq!(s.borde, vk::BorderColor::FLOAT_OPAQUE_WHITE);
+        assert_eq!(s.direccion[0], vk::SamplerAddressMode::CLAMP_TO_BORDER);
+    }
+
+    #[test]
+    fn desconocidos_no_fallan() {
+        let (s, d) = sampler_constante([(7 << 0) | (2 << 9) | (1 << 61), 1 << 20]);
+        assert_eq!(s.direccion[0], vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        assert_eq!(s.mag, vk::Filter::LINEAR);
+        assert_eq!(d.len(), 3);
+    }
+}

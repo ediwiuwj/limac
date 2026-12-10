@@ -12,7 +12,8 @@ use crate::vk::{err, Gpu, Res};
 pub struct Motor {
     pub gpu: Gpu,
     pub(crate) pool: vk::CommandPool,
-    fijo: std::sync::OnceLock<vk::Sampler>,
+    /// Samplers constantes de los shaders (constexpr), uno por estado de Metal.
+    constantes: std::sync::Mutex<HashMap<[u64; 2], vk::Sampler>>,
 }
 
 /// Buffer de Metal: memoria compartida (memfd) que ven a la vez la CPU, macOS y la GPU.
@@ -96,7 +97,7 @@ impl Motor {
         let ci = vk::CommandPoolCreateInfo::default().queue_family_index(gpu.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         // SAFETY: dispositivo válido.
         let pool = unsafe { gpu.device.create_command_pool(&ci, None) }.map_err(err("vkCreateCommandPool"))?;
-        Ok(Motor { gpu, pool, fijo: std::sync::OnceLock::new() })
+        Ok(Motor { gpu, pool, constantes: Default::default() })
     }
 
     /// Graba y ejecuta órdenes, esperando a que acaben.
@@ -152,14 +153,57 @@ impl Motor {
         })
     }
 
-    /// Sampler para los samplers constantes de los shaders (lineal y sujeto al borde) mientras su estado de 64 bits no
-    /// se decodifique; uno por motor.
-    pub fn sampler_fijo(&self) -> Res<vk::Sampler> {
-        if let Some(s) = self.fijo.get() {
+    /// Sampler de un sampler constante del shader (`constexpr sampler`) con su estado de Metal decodificado (ver
+    /// `formatos::sampler_constante`); uno por estado y por motor.
+    pub fn sampler_constante(&self, estado: [u64; 2]) -> Res<vk::Sampler> {
+        let mut cache = self.constantes.lock().unwrap();
+        if let Some(s) = cache.get(&estado) {
             return Ok(*s);
         }
-        let s = self.sampler(true)?;
-        let _ = self.fijo.set(s);
+        let (c, desconocidos) = crate::formatos::sampler_constante(estado);
+        if !desconocidos.is_empty() {
+            eprintln!("tahoe-gpu: sampler constante {:#018x} {:#x}: {} (se usa lo más parecido)", estado[0], estado[1], desconocidos.join(", "));
+        }
+        let lim = &self.gpu.props.limits;
+        let aniso = c.anisotropia > 1 && lim.max_sampler_anisotropy > 1.0 && c.normalizadas;
+        let mut ci = vk::SamplerCreateInfo::default()
+            .mag_filter(c.mag)
+            .min_filter(c.min)
+            .mipmap_mode(c.mip.unwrap_or(vk::SamplerMipmapMode::NEAREST))
+            .address_mode_u(c.direccion[0])
+            .address_mode_v(c.direccion[1])
+            .address_mode_w(c.direccion[2])
+            .mip_lod_bias(c.sesgo.clamp(-lim.max_sampler_lod_bias, lim.max_sampler_lod_bias))
+            .anisotropy_enable(aniso)
+            .max_anisotropy((c.anisotropia as f32).min(lim.max_sampler_anisotropy))
+            .compare_enable(c.comparar.is_some())
+            .compare_op(c.comparar.unwrap_or(vk::CompareOp::NEVER))
+            .min_lod(c.lod[0])
+            // sin mipmaps se lee solo el nivel 0 (como en Metal): maxLod 0,25 con mipmapMode nearest
+            .max_lod(if c.mip.is_none() { c.lod[0].max(0.0).min(0.25) } else { c.lod[1] })
+            .border_color(c.borde)
+            .unnormalized_coordinates(!c.normalizadas);
+        if !c.normalizadas {
+            // coordenadas en píxeles: Vulkan pide un filtro para todo, nivel 0, sujetar al borde y nada más
+            let sujetar = |a: vk::SamplerAddressMode| if a == vk::SamplerAddressMode::CLAMP_TO_BORDER { a } else { vk::SamplerAddressMode::CLAMP_TO_EDGE };
+            ci = ci
+                .min_filter(c.mag)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .min_lod(0.0)
+                .max_lod(0.0)
+                .mip_lod_bias(0.0)
+                .anisotropy_enable(false)
+                .compare_enable(false)
+                .address_mode_u(sujetar(c.direccion[0]))
+                .address_mode_v(sujetar(c.direccion[1]));
+        }
+        if c.reduccion != 0 {
+            // min/max necesita samplerFilterMinmax, que el dispositivo aún no activa: media ponderada
+            eprintln!("tahoe-gpu: sampler constante {:#018x}: reducción min/max sin soporte (se usa la media)", estado[0]);
+        }
+        // SAFETY: dispositivo válido.
+        let s = unsafe { self.gpu.device.create_sampler(&ci, None) }.map_err(err("vkCreateSampler"))?;
+        cache.insert(estado, s);
         Ok(s)
     }
 
@@ -439,6 +483,9 @@ impl Drop for Motor {
         // SAFETY: se espera a que la GPU termine antes de destruir.
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
+            for (_, s) in self.constantes.get_mut().unwrap().drain() {
+                self.gpu.device.destroy_sampler(s, None);
+            }
             self.gpu.device.destroy_command_pool(self.pool, None);
         }
     }
