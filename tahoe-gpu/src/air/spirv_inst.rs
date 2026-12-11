@@ -952,6 +952,12 @@ impl Tr<'_> {
                 break;
             }
         }
+        // Cada alloca tiene base privada fija con desplazamiento constante 0 en toda la función:
+        // así al cruzar bloques (p. ej. al pasar una estructura con textura/sampler a una función
+        // incrustada como en MPSImage F11H) no pierde `Off::C(0)` y `manejadores` sigue encontrándola.
+        for &v in self.privadas.keys() {
+            self.fijos.insert(v, TV::Ptr(Base::Priv(v), Off::C(0)));
+        }
     }
 
     /// Antes de saltar de `desde` a `hacia`: los phi de `hacia` reciben su valor (todos leídos antes de escribir).

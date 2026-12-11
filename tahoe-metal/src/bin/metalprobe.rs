@@ -300,6 +300,10 @@ fn memoria(d: Id) -> i32 {
         objc::m1::<u64, ()>(td, "setHeight:", 64);
         let st: MTLSizeAndAlign = objc::m1(d, "heapTextureSizeAndAlignWithDescriptor:", td);
         ver(st == MTLSizeAndAlign { size: 16384, align: 4096 }, &format!("heapTextureSizeAndAlign(64×64 RGBA8) = {st:?}"));
+        let al_lin: u64 = objc::m1(d, "minimumLinearTextureAlignmentForPixelFormat:", 80u64);
+        ver(al_lin == 256, &format!("minimumLinearTextureAlignmentForPixelFormat(BGRA8) = {al_lin}"));
+        let al_tb: u64 = objc::m1(d, "minimumTextureBufferAlignmentForPixelFormat:", 80u64);
+        ver(al_tb == 256, &format!("minimumTextureBufferAlignmentForPixelFormat(BGRA8) = {al_tb}"));
 
         let hd: Id = nuevo("MTLHeapDescriptor");
         objc::m1::<u64, ()>(hd, "setSize:", 65536);

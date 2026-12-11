@@ -154,6 +154,11 @@ extern "C-unwind" fn soporta_muestras(_this: Id, _cmd: Sel, n: u64) -> Bool {
 extern "C-unwind" fn soporta_amplificacion(_this: Id, _cmd: Sel, n: u64) -> Bool {
     (n == 1) as Bool
 }
+/// minimumLinearTextureAlignmentForPixelFormat: / minimumTextureBufferAlignmentForPixelFormat:
+/// CoreImage y Metal 2 exigen una potencia de dos no nula (256 bytes en Mac/Vulkan).
+extern "C-unwind" fn alineacion_textura_lineal(_this: Id, _cmd: Sel, _formato: u64) -> u64 {
+    256
+}
 extern "C-unwind" fn pipeline_funcion(_this: Id, _cmd: Sel, f: Id, error: *mut Id) -> Id {
     clases::nuevo_pipeline(f, error)
 }
@@ -388,6 +393,8 @@ extern "C" fn registrar() {
             ("isDepth24Stencil8PixelFormatSupported", no as *const c_void, "c@:"),
             ("supportsSampleCount:", soporta_muestras as *const c_void, "c@:Q"),
             ("supportsVertexAmplificationCount:", soporta_amplificacion as *const c_void, "c@:Q"),
+            ("minimumLinearTextureAlignmentForPixelFormat:", alineacion_textura_lineal as *const c_void, "Q@:Q"),
+            ("minimumTextureBufferAlignmentForPixelFormat:", alineacion_textura_lineal as *const c_void, "Q@:Q"),
             ("newLibraryWithData:error:", biblioteca_datos as *const c_void, "@@:@^@"),
             ("newLibraryWithFile:error:", biblioteca_archivo as *const c_void, "@@:@^@"),
             ("newLibraryWithURL:error:", biblioteca_url as *const c_void, "@@:@^@"),
