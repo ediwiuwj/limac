@@ -59,6 +59,9 @@ fn main() {
         if std::env::args().nth(1).as_deref() == Some("profundidad") {
             std::process::exit(profundidad(d));
         }
+        if std::env::args().nth(1).as_deref() == Some("msaa") {
+            std::process::exit(msaa(d));
+        }
         std::process::exit(0);
     }
 }
@@ -598,6 +601,142 @@ fn profundidad(d: Id) -> i32 {
         ver(negro(&px, izq.0, izq.1) && negro(&px, der.0, der.1), "sin cull se dibujan los dos sentidos");
     }
     println!("profundidad: {fallos} fallos");
+    if fallos == 0 { 0 } else { 6 }
+}
+
+/// MSAA: un triángulo en diagonal (mitad de abajo a la izquierda) sobre rojo, dibujado en una textura de 4 muestras y
+/// resuelto en una de una. Con MSAA de verdad, los píxeles del borde salen con valores intermedios; con una muestra,
+/// no. También guardar y resolver (StoreAndMultisampleResolve) y luego cargar la multimuestra y resolver otra vez.
+fn msaa(d: Id) -> i32 {
+    const RUTA: &str = "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib";
+    const N: u64 = 64;
+    let mut fallos = 0;
+    let mut ver = |ok: bool, que: &str| {
+        println!("  {} {que}", if ok { "ok   " } else { "FALLO" });
+        if !ok {
+            fallos += 1;
+        }
+    };
+    // SAFETY: d es un MTLDevice; clases y selectores de Metal con sus firmas.
+    unsafe {
+        let nuevo = |c: &str| -> Id { objc::m0(objc::m0::<Id>(objc::clase(c), "alloc"), "init") };
+        ver(objc::m1::<u64, i8>(d, "supportsSampleCount:", 4) != 0, "supportsSampleCount:4");
+        let mut err: Id = std::ptr::null_mut();
+        let lib: Id = objc::m2(d, "newLibraryWithFile:error:", objc::nsstring(RUTA), &mut err as *mut Id);
+        if lib.is_null() {
+            println!("biblioteca: nil");
+            return 3;
+        }
+        let vf: Id = objc::m1(lib, "newFunctionWithName:", objc::nsstring("std_vert0_lpf"));
+        let ff: Id = objc::m1(lib, "newFunctionWithName:", objc::nsstring("attachment_clear_frag_lpf"));
+        let pipeline = |muestras: u64| -> Id {
+            let pd: Id = nuevo("MTLRenderPipelineDescriptor");
+            objc::m1::<Id, ()>(pd, "setVertexFunction:", vf);
+            objc::m1::<Id, ()>(pd, "setFragmentFunction:", ff);
+            let ca0: Id = objc::m1(objc::m0::<Id>(pd, "colorAttachments"), "objectAtIndexedSubscript:", 0u64);
+            objc::m1::<u64, ()>(ca0, "setPixelFormat:", 80);
+            objc::m1::<u64, ()>(pd, "setRasterSampleCount:", muestras);
+            let vd: Id = objc::m0(objc::clase("MTLVertexDescriptor"), "vertexDescriptor");
+            let attrs: Id = objc::m0(vd, "attributes");
+            for (i, f, o) in [(0u64, 31u64, 0u64), (1, 29, 0), (3, 31, 16)] {
+                let a: Id = objc::m1(attrs, "objectAtIndexedSubscript:", i);
+                objc::m1::<u64, ()>(a, "setFormat:", f);
+                objc::m1::<u64, ()>(a, "setOffset:", o);
+                objc::m1::<u64, ()>(a, "setBufferIndex:", 0);
+            }
+            let lo: Id = objc::m1(objc::m0::<Id>(vd, "layouts"), "objectAtIndexedSubscript:", 0u64);
+            objc::m1::<u64, ()>(lo, "setStride:", 32);
+            objc::m1::<Id, ()>(pd, "setVertexDescriptor:", vd);
+            let mut e: Id = std::ptr::null_mut();
+            let p: Id = objc::m2(d, "newRenderPipelineStateWithDescriptor:error:", pd, &mut e as *mut Id);
+            if p.is_null() {
+                println!("pipeline ({muestras} muestras): nil ({})", objc::texto(if e.is_null() { e } else { objc::m0(e, "localizedDescription") }));
+            }
+            p
+        };
+        let (p4, p1) = (pipeline(4), pipeline(1));
+        if p4.is_null() || p1.is_null() {
+            return 4;
+        }
+        let td = |tipo: u64, muestras: u64, uso: u64, privada: bool| -> Id {
+            let g: unsafe extern "C" fn(Id, objc::Sel, u64, u64, u64, i8) -> Id = std::mem::transmute(objc::objc_msgSend as *const ());
+            let t = g(objc::clase("MTLTextureDescriptor"), objc::sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, N, N, 0);
+            objc::m1::<u64, ()>(t, "setTextureType:", tipo);
+            objc::m1::<u64, ()>(t, "setSampleCount:", muestras);
+            objc::m1::<u64, ()>(t, "setUsage:", uso);
+            if privada {
+                objc::m1::<u64, ()>(t, "setStorageMode:", 2);
+            }
+            objc::m1(d, "newTextureWithDescriptor:", t)
+        };
+        let ms: Id = td(4, 4, 4, true);
+        let (res1, res2, simple): (Id, Id, Id) = (td(2, 1, 5, false), td(2, 1, 5, false), td(2, 1, 5, false));
+        if ms.is_null() || res1.is_null() || res2.is_null() || simple.is_null() {
+            println!("texturas: nil");
+            return 5;
+        }
+        ver(objc::m0::<u64>(ms, "sampleCount") == 4 && objc::m0::<u64>(ms, "textureType") == 4, "textura 2DMultisample de 4 muestras");
+        let mut ident = [0f32; 16];
+        for i in 0..4 {
+            ident[i * 4 + i] = 1.0;
+        }
+        let tri: [f32; 24] = [-1.0, -1.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let q: Id = objc::m0(d, "newCommandQueue");
+        // un pase sobre `color` (carga o limpia a rojo), con resolve opcional en `resuelto`, con o sin el triángulo
+        let pase = |p: Id, color: Id, cargar: bool, guardar: u64, resuelto: Id, dibujar: bool| {
+            let rp: Id = objc::m0(objc::clase("MTLRenderPassDescriptor"), "renderPassDescriptor");
+            let a0: Id = objc::m1(objc::m0::<Id>(rp, "colorAttachments"), "objectAtIndexedSubscript:", 0u64);
+            objc::m1::<Id, ()>(a0, "setTexture:", color);
+            objc::m1::<u64, ()>(a0, "setLoadAction:", if cargar { 1 } else { 2 });
+            objc::m1::<u64, ()>(a0, "setStoreAction:", guardar);
+            if !resuelto.is_null() {
+                objc::m1::<Id, ()>(a0, "setResolveTexture:", resuelto);
+            }
+            objc::m1::<MTLClearColor, ()>(a0, "setClearColor:", MTLClearColor { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+            let cb: Id = objc::m0(q, "commandBuffer");
+            let enc: Id = objc::m1(cb, "renderCommandEncoderWithDescriptor:", rp);
+            if dibujar {
+                objc::m1::<Id, ()>(enc, "setRenderPipelineState:", p);
+                objc::m3::<*const f32, u64, u64, ()>(enc, "setVertexBytes:length:atIndex:", tri.as_ptr(), 96, 0);
+                objc::m3::<*const f32, u64, u64, ()>(enc, "setVertexBytes:length:atIndex:", ident.as_ptr(), 64, 2);
+                objc::m3::<u64, u64, u64, ()>(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3);
+            }
+            objc::m0::<()>(enc, "endEncoding");
+            objc::m0::<()>(cb, "commit");
+            objc::m0::<()>(cb, "waitUntilCompleted");
+            let st: u64 = objc::m0(cb, "status");
+            if st != 4 {
+                println!("  command buffer: estado {st}");
+            }
+        };
+        let leer = |t: Id| -> Vec<u8> {
+            let mut px = vec![0u8; (N * N * 4) as usize];
+            let f: unsafe extern "C" fn(Id, objc::Sel, *mut u8, u64, MTLRegion, u64) = std::mem::transmute(objc::objc_msgSend as *const ());
+            f(t, objc::sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), px.as_mut_ptr(), N * 4, MTLRegion { x: 0, y: 0, z: 0, w: N, h: N, d: 1 }, 0);
+            px
+        };
+        // rojo (canal R de BGRA) de cada píxel; cuántos son intermedios (ni 0 ni 255)
+        let intermedios = |px: &[u8]| -> usize { (0..(N * N) as usize).filter(|i| px[i * 4 + 2] != 0 && px[i * 4 + 2] != 255).count() };
+        let r = |px: &[u8], x: u64, y: u64| px[((y * N + x) * 4 + 2) as usize];
+        // 1. MultisampleResolve
+        pase(p4, ms, false, 2, res1, true);
+        let px1 = leer(res1);
+        let n1 = intermedios(&px1);
+        println!("  resuelto: rojo abajo a la izquierda {}, arriba a la derecha {}, {n1} píxeles de borde con valores intermedios", r(&px1, 8, 56), r(&px1, 56, 8));
+        ver(r(&px1, 8, 56) == 0 && r(&px1, 56, 8) == 255, "MultisampleResolve: dentro negro, fuera rojo");
+        ver(n1 >= 16, "MultisampleResolve: el borde en diagonal sale suavizado (valores intermedios)");
+        // 2. sin MSAA no hay intermedios
+        pase(p1, simple, false, 1, std::ptr::null_mut(), true);
+        let ns = intermedios(&leer(simple));
+        ver(ns == 0, &format!("con una muestra no hay valores intermedios ({ns})"));
+        // 3. guardar y resolver, y luego cargar la multimuestra y resolver otra vez sin dibujar: lo mismo
+        pase(p4, ms, false, 3, res1, true);
+        let a = leer(res1);
+        pase(p4, ms, true, 2, res2, false);
+        let b = leer(res2);
+        ver(a == b && intermedios(&b) >= 16, "StoreAndMultisampleResolve guarda la multimuestra: cargarla y resolver da lo mismo");
+    }
+    println!("msaa: {fallos} fallos");
     if fallos == 0 { 0 } else { 6 }
 }
 

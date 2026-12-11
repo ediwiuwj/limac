@@ -64,6 +64,8 @@ pub struct Textura {
     pub capas: u32,
     pub formato: vk::Format,
     pub bpp: u32,
+    /// muestras por píxel (MSAA; 1 normalmente)
+    pub muestras: u32,
     pub(crate) image: vk::Image,
     mem: vk::DeviceMemory,
     pub vista: vk::ImageView,
@@ -296,7 +298,46 @@ impl Motor {
     /// Textura de cualquier forma y con `niveles` niveles de mipmap; los usos, los que admita el formato.
     #[allow(clippy::too_many_arguments)]
     pub fn textura_completa(&self, forma: Forma, ancho: u32, alto: u32, prof: u32, capas: u32, niveles: u32, formato: vk::Format) -> Res<Textura> {
+        self.textura_muestras(forma, ancho, alto, prof, capas, niveles, 1, formato)
+    }
+
+    /// Muestras por píxel que admite la GPU para un formato de color o de profundidad (como bits de SampleCountFlags).
+    pub fn muestras_admitidas(&self, formato: vk::Format) -> vk::SampleCountFlags {
+        let l = &self.gpu.props.limits;
+        let a = crate::formatos::aspecto(formato);
+        if a.contains(vk::ImageAspectFlags::DEPTH) && a.contains(vk::ImageAspectFlags::STENCIL) {
+            l.framebuffer_depth_sample_counts & l.framebuffer_stencil_sample_counts
+        } else if a.contains(vk::ImageAspectFlags::DEPTH) {
+            l.framebuffer_depth_sample_counts
+        } else if a.contains(vk::ImageAspectFlags::STENCIL) {
+            l.framebuffer_stencil_sample_counts
+        } else {
+            l.framebuffer_color_sample_counts
+        }
+    }
+
+    /// Las muestras que se usan de verdad para `n` pedidas: la menor cuenta admitida por colores y profundidad que no
+    /// sea menor que `n` (llvmpipe solo tiene 1 y 4; Metal admite 2). Texturas y pipelines usan la misma, así que siguen
+    /// siendo compatibles.
+    pub fn ajustar_muestras(&self, n: u32) -> u32 {
+        if n <= 1 {
+            return 1;
+        }
+        let l = &self.gpu.props.limits;
+        let ok = l.framebuffer_color_sample_counts & l.framebuffer_depth_sample_counts;
+        [2u32, 4, 8, 16, 32, 64].into_iter().find(|&m| m >= n && ok.contains(vk::SampleCountFlags::from_raw(m))).unwrap_or(1)
+    }
+
+    /// Como `textura_completa`, con `muestras` muestras por píxel (MTLTextureType2DMultisample y su array): solo 2D, un
+    /// nivel, y sin uso de almacenamiento (las imágenes multimuestra no se escriben desde shaders).
+    #[allow(clippy::too_many_arguments)]
+    pub fn textura_muestras(&self, forma: Forma, ancho: u32, alto: u32, prof: u32, capas: u32, niveles: u32, muestras: u32, formato: vk::Format) -> Res<Textura> {
         let d = &self.gpu.device;
+        let muestras = self.ajustar_muestras(muestras);
+        let flag_muestras = vk::SampleCountFlags::from_raw(muestras);
+        if muestras > 1 && (!muestras.is_power_of_two() || !self.muestras_admitidas(formato).contains(flag_muestras)) {
+            return Err(format!("{muestras} muestras por píxel sin soporte en {formato:?}"));
+        }
         let bpp = match formato {
             vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32G32B32A32_UINT | vk::Format::R32G32B32A32_SINT => 16,
             vk::Format::R16G16B16A16_SFLOAT => 8,
@@ -325,11 +366,11 @@ impl Motor {
                 .image_type(tipo)
                 .format(formato)
                 .extent(vk::Extent3D { width: ancho, height: alto, depth: prof })
-                .mip_levels(niveles.max(1))
+                .mip_levels(if muestras > 1 { 1 } else { niveles.max(1) })
                 .array_layers(capas)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(flag_muestras)
                 .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(self.usos_formato(formato))
+                .usage(if muestras > 1 { self.usos_formato(formato) & !vk::ImageUsageFlags::STORAGE } else { self.usos_formato(formato) })
                 .initial_layout(vk::ImageLayout::UNDEFINED);
             let image = d.create_image(&ci, None).map_err(err("vkCreateImage"))?;
             let req = d.get_image_memory_requirements(image);
@@ -337,9 +378,9 @@ impl Motor {
             let mem = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).map_err(err("vkAllocateMemory"))?;
             d.bind_image_memory(image, mem, 0).map_err(err("vkBindImageMemory"))?;
             let aspecto = crate::formatos::aspecto(formato);
-            let sr = vk::ImageSubresourceRange::default().aspect_mask(aspecto).level_count(niveles.max(1)).layer_count(capas);
+            let sr = vk::ImageSubresourceRange::default().aspect_mask(aspecto).level_count(if muestras > 1 { 1 } else { niveles.max(1) }).layer_count(capas);
             let vista = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vista_t).format(formato).subresource_range(sr), None).map_err(err("vkCreateImageView"))?;
-            let t = Textura { ancho, alto, prof, capas, formato, bpp, image, mem, vista };
+            let t = Textura { ancho, alto, prof, capas, formato, bpp, muestras, image, mem, vista };
             // todas las texturas viven en GENERAL (se leen, muestrean y escriben sin más transiciones)
             self.una_vez(|d, cb| {
                 let b = [vk::ImageMemoryBarrier::default().image(image).subresource_range(sr).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::GENERAL).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];

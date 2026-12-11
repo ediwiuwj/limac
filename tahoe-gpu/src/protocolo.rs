@@ -30,7 +30,7 @@ pub mod tipo {
     pub const COMANDOS: u32 = 6;
     /// driver → servidor: textura {u32 id, u32 tipo (MTLTextureType), u32 formato (MTLPixelFormat), u32 ancho, u32 alto,
     /// u32 profundidad, u32 niveles, u32 capas, u32 uso (MTLTextureUsage), texto IOSurface ("" o la ruta en /dev/shm),
-    /// u64 bytes por fila de la IOSurface}. Respuesta vacía.
+    /// u64 bytes por fila de la IOSurface, [u32 muestras (sampleCount; opcional, 1 si falta)]}. Respuesta vacía.
     pub const TEXTURA: u32 = 7;
     /// driver → servidor: replaceRegion {u32 id, u32 nivel, u32 capa, u32 x, u32 y, u32 z, u32 ancho, u32 alto,
     /// u32 prof, u32 bytes por fila, bytes píxeles}. Respuesta vacía.
@@ -49,7 +49,7 @@ pub mod tipo {
     /// operaciones (MTLBlendFactor/MTLBlendOperation: src rgb, dst rgb, op rgb, src alfa, dst alfa, op alfa), u32
     /// máscara (MTLColorWriteMask)}, u32 formato de profundidad, u32 clase de topología, [opcional] 2 × {u32 n, n ×
     /// función} (las linkedFunctions del vertex y del fragment, con el mismo formato que vertex y fragment), [opcional]
-    /// u32 formato de estarcido}.
+    /// u32 formato de estarcido, [opcional] u32 muestras (rasterSampleCount)}.
     /// Constantes: {u32 n, n × {u32 índice, u32 tipo (MTLDataType), bytes valor}}. Respuesta vacía.
     pub const PIPELINE_RENDER: u32 = 11;
     /// driver → servidor: forma de un argument buffer (newArgumentEncoderWithBufferIndex:) {u32 biblioteca, texto
@@ -129,6 +129,9 @@ pub mod orden {
     /// u32 carga, u32 guardar, f32 profundidad de limpiar, u32 textura de estarcido (0: ninguna), u32 nivel, u32 capa,
     /// u32 carga, u32 guardar, u32 estarcido de limpiar}
     pub const PROF_PASE: u32 = 24;
+    /// texturas donde se resuelven los colores multimuestra (justo tras PASE) {u32 n, n × {u32 color, u32 textura,
+    /// u32 nivel, u32 capa}}
+    pub const RESOLVER: u32 = 25;
     /// estado de profundidad y estarcido (MTLDepthStencilDescriptor) {u32 comparación (MTLCompareFunction), u32
     /// escribir profundidad, 2 × (frente, dorso) {u32 activo, u32 comparación, u32 fallo, u32 fallo de profundidad,
     /// u32 pasa (MTLStencilOperation), u32 máscara de lectura, u32 máscara de escritura}}

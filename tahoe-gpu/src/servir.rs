@@ -105,6 +105,8 @@ struct Render {
     colores: Vec<(vk::Format, Mezcla)>,
     /// formato del adjunto de profundidad/estarcido (UNDEFINED: sin él)
     formato_prof: vk::Format,
+    /// muestras por píxel (rasterSampleCount)
+    muestras: u32,
     por_topologia: HashMap<Variante, PipelineRender>,
     /// las dos etapas con desplazamientos de buffer sin alinear (None si no se pudieron traducir)
     desplazada: Option<(spirv::Traduccion, Option<spirv::Traduccion>)>,
@@ -361,7 +363,8 @@ impl Cliente {
                 let (id, t, f, w, h, d, nv, cp, us) = (l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?);
                 let _ = us;
                 let (sup, bpr) = (l.texto()?, l.u64()?);
-                self.textura(id, t, f, w, h, d.max(1), nv.max(1), cp.max(1), &sup, bpr).map_err(io)?;
+                let muestras = l.u32().unwrap_or(1).max(1);
+                self.textura(id, t, f, w, h, d.max(1), nv.max(1), cp.max(1), muestras, &sup, bpr).map_err(io)?;
             }
             tipo::TEXTURA_SUBIR | tipo::TEXTURA_BAJAR => {
                 let id = l.u32()?;
@@ -493,11 +496,12 @@ impl Cliente {
                 // formato de estarcido (después de las funciones enlazadas; los clientes viejos no lo mandan). Con los dos, el
                 // de profundidad (en Metal suelen ser la misma textura, Depth32Float_Stencil8 o Depth24Unorm_Stencil8)
                 let fmt_est = l.u32().unwrap_or(0);
+                let muestras = l.u32().unwrap_or(1).max(1);
                 let fmt = if fmt_prof != 0 { fmt_prof } else { fmt_est };
                 let formato_prof = if fmt == 0 { vk::Format::UNDEFINED } else { formatos::pixel(fmt).map(|x| x.0).ok_or_else(|| io(format!("formato de profundidad {fmt} sin soporte")))? };
                 self.renders.insert(
                     id,
-                    Render { nombre: format!("{fv} + {ff}"), v, f, atributos, enlaces_vertices, colores, formato_prof, por_topologia: HashMap::new(), desplazada, por_topologia_d: HashMap::new() },
+                    Render { nombre: format!("{fv} + {ff}"), v, f, atributos, enlaces_vertices, colores, formato_prof, muestras, por_topologia: HashMap::new(), desplazada, por_topologia_d: HashMap::new() },
                 );
             }
             otro => return Err(io(format!("mensaje {otro} desconocido"))),
@@ -514,11 +518,14 @@ impl Cliente {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn textura(&mut self, id: u32, tipo: u32, fmt: u32, w: u32, h: u32, prof: u32, niveles: u32, capas: u32, sup: &str, bpr: u64) -> Res<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn textura(&mut self, id: u32, tipo: u32, fmt: u32, w: u32, h: u32, prof: u32, niveles: u32, capas: u32, muestras: u32, sup: &str, bpr: u64) -> Res<()> {
         let forma = formatos::forma(tipo).ok_or_else(|| format!("MTLTextureType {tipo} sin soporte"))?;
         let (vf, _) = formatos::pixel(fmt).ok_or_else(|| format!("MTLPixelFormat {fmt} sin soporte"))?;
         let m = self.motor.lock().unwrap();
-        let t = m.textura_completa(forma, w, h, prof, capas, niveles, vf)?;
+        // MTLTextureType2DMultisample (4) y 2DMultisampleArray (8): las muestras que diga el descriptor
+        let muestras = if matches!(tipo, 4 | 8) { muestras } else { 1 };
+        let t = m.textura_muestras(forma, w, h, prof, capas, niveles, muestras, vf)?;
         let superficie = if sup.is_empty() {
             None
         } else {
@@ -592,6 +599,8 @@ impl Cliente {
         let mut pase: Option<Vec<(u32, u32, u32, Carga, bool)>> = None;
         // orden::PROF_PASE del pase en curso
         let mut prof_pase: Option<[u32; 12]> = None;
+        // orden::RESOLVER del pase en curso: (color, textura, nivel, capa)
+        let mut resolver: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut dibujos: Vec<DibujoDesc> = Vec::new();
         let mut est = EstadoRender::default();
         let r = (|| -> Res<()> {
@@ -719,6 +728,7 @@ impl Cliente {
                         }
                         pase = Some(c);
                         prof_pase = None;
+                        resolver.clear();
                         dibujos.clear();
                         enl = Default::default();
                         est = EstadoRender::default();
@@ -730,6 +740,11 @@ impl Cliente {
                             *x = l.u32().map_err(e)?;
                         }
                         prof_pase = Some(v);
+                    }
+                    orden::RESOLVER => {
+                        for _ in 0..l.u32().map_err(e)? {
+                            resolver.push((l.u32().map_err(e)?, l.u32().map_err(e)?, l.u32().map_err(e)?, l.u32().map_err(e)?));
+                        }
                     }
                     orden::PROF_ESTADO => {
                         let mut v = [0u32; 16];
@@ -779,7 +794,7 @@ impl Cliente {
                     }
                     orden::FIN_PASE => {
                         let colores = pase.take().ok_or("fin de pase sin pase")?;
-                        self.pase(&m, &colores, prof_pase.take(), &dibujos, &temporales)?;
+                        self.pase(&m, &colores, prof_pase.take(), &std::mem::take(&mut resolver), &dibujos, &temporales)?;
                         dibujos.clear();
                         enl = Default::default();
                     }
@@ -930,7 +945,8 @@ impl Cliente {
     }
 
     /// Un pase de render: pipelines por topología, IOSurfaces al día, dibujos y vuelta de los attachments a sus IOSurfaces.
-    fn pase(&mut self, m: &Motor, colores: &[(u32, u32, u32, Carga, bool)], prof: Option<[u32; 12]>, dibujos: &[DibujoDesc], temporales: &[Buffer]) -> Res<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn pase(&mut self, m: &Motor, colores: &[(u32, u32, u32, Carga, bool)], prof: Option<[u32; 12]>, resolver: &[(u32, u32, u32, u32)], dibujos: &[DibujoDesc], temporales: &[Buffer]) -> Res<()> {
         // pipelines (fase mutable); la variante con desplazamientos si algún buffer está sin alinear
         let alin = m.alineacion_buffer();
         let mut desplazar = Vec::with_capacity(dibujos.len());
@@ -960,6 +976,7 @@ impl Cliente {
                     cull: d.est.cull,
                     horario: d.est.horario,
                     sesgo: d.est.sesgo != [0.0; 3],
+                    muestras: r.muestras,
                 })?;
                 cache.insert(clave, p);
             }
@@ -990,8 +1007,13 @@ impl Cliente {
         }
         let cps: Vec<ColorPase> = colores
             .iter()
-            .map(|(t, nivel, capa, carga, guardar)| -> Res<ColorPase> {
-                Ok(ColorPase { textura: &self.texturas.get(t).ok_or_else(|| format!("textura {t} desconocida"))?.t, nivel: *nivel, capa: *capa, carga: *carga, guardar: *guardar })
+            .enumerate()
+            .map(|(i, (t, nivel, capa, carga, guardar))| -> Res<ColorPase> {
+                let resuelto = match resolver.iter().find(|r| r.0 as usize == i) {
+                    Some(&(_, rt, rn, rc)) => Some((&self.texturas.get(&rt).ok_or_else(|| format!("textura de resolve {rt} desconocida"))?.t, rn, rc)),
+                    None => None,
+                };
+                Ok(ColorPase { textura: &self.texturas.get(t).ok_or_else(|| format!("textura {t} desconocida"))?.t, nivel: *nivel, capa: *capa, carga: *carga, guardar: *guardar, resolver: resuelto })
             })
             .collect::<Res<_>>()?;
         // profundidad y estarcido: la textura de profundidad o, si no hay, la de estarcido (Vulkan no admite las dos por
@@ -1081,6 +1103,12 @@ impl Cliente {
         }
         traza(|| "pase terminado".into());
         for t in &escritas_ind {
+            if let Some(tx) = self.texturas.get(t) {
+                Self::sincronizar(m, tx, false)?;
+            }
+        }
+        // colores resueltos → sus IOSurfaces (el drawable suele ser el resuelto)
+        for (_, t, _, _) in resolver {
             if let Some(tx) = self.texturas.get(t) {
                 Self::sincronizar(m, tx, false)?;
             }

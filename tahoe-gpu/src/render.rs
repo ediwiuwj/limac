@@ -166,6 +166,8 @@ pub struct DescRender<'a> {
     pub horario: bool,
     /// hay sesgo de profundidad (el valor es dinámico)
     pub sesgo: bool,
+    /// muestras por píxel (rasterSampleCount; 1 sin MSAA)
+    pub muestras: u32,
 }
 
 pub struct PipelineRender {
@@ -217,6 +219,8 @@ pub struct ColorPase<'a> {
     pub capa: u32,
     pub carga: Carga,
     pub guardar: bool,
+    /// textura (de una muestra), nivel y capa donde se resuelve este color multimuestra (MTLStoreActionMultisampleResolve)
+    pub resolver: Option<(&'a Textura, u32, u32)>,
 }
 
 pub struct Dibujo<'a> {
@@ -245,15 +249,21 @@ pub struct Dibujo<'a> {
 /// Formato de profundidad y cargas/guardar de la profundidad y del estarcido.
 type ProfCompat = (vk::Format, [vk::AttachmentLoadOp; 2], [bool; 2]);
 
-fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::AttachmentLoadOp], guardar: &[bool], prof: Option<ProfCompat>) -> Res<vk::RenderPass> {
+/// Render pass de un pase o compatible con un pipeline: colores (0..n), profundidad (n, si hay) y, detrás, los colores
+/// resueltos (`resolver[i]`: formato del color i resuelto). Con un solo subpase, Vulkan no mira los adjuntos de resolve
+/// para la compatibilidad con el pipeline. Con una muestra, cada color también es input attachment (el fragment puede
+/// leer el destino); con MSAA no (el traductor lee el destino como subpassInput de una muestra).
+#[allow(clippy::too_many_arguments)]
+fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::AttachmentLoadOp], guardar: &[bool], prof: Option<ProfCompat>, muestras: u32, resolver: &[Option<vk::Format>]) -> Res<vk::RenderPass> {
     let st = |g: bool| if g { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE };
+    let flag_muestras = vk::SampleCountFlags::from_raw(muestras.max(1));
     let mut att: Vec<vk::AttachmentDescription> = formatos
         .iter()
         .enumerate()
         .map(|(i, &f)| {
             vk::AttachmentDescription::default()
                 .format(f)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(flag_muestras)
                 .load_op(cargas.get(i).copied().unwrap_or(vk::AttachmentLoadOp::LOAD))
                 .store_op(if guardar.get(i).copied().unwrap_or(true) { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE })
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
@@ -269,7 +279,7 @@ fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::Attac
         att.push(
             vk::AttachmentDescription::default()
                 .format(f)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(flag_muestras)
                 .load_op(c[0])
                 .store_op(st(g[0]))
                 .stencil_load_op(c[1])
@@ -280,7 +290,35 @@ fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::Attac
     }
     // cada color es también input attachment (el fragment puede leer el destino, `[[color(n)]]`), siempre, para que
     // todos los pases con los mismos formatos sean compatibles; la autodependencia permite la barrera entre dibujos
-    let mut sub = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&refs).input_attachments(&refs)];
+    let mut refs_res = Vec::new();
+    if resolver.iter().any(|r| r.is_some()) {
+        for r in resolver.iter().chain(std::iter::repeat(&None)).take(formatos.len()) {
+            match r {
+                Some(f) => {
+                    refs_res.push(vk::AttachmentReference::default().attachment(att.len() as u32).layout(vk::ImageLayout::GENERAL));
+                    att.push(
+                        vk::AttachmentDescription::default()
+                            .format(*f)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                            .store_op(vk::AttachmentStoreOp::STORE)
+                            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                            .initial_layout(vk::ImageLayout::GENERAL)
+                            .final_layout(vk::ImageLayout::GENERAL),
+                    );
+                }
+                None => refs_res.push(vk::AttachmentReference::default().attachment(vk::ATTACHMENT_UNUSED).layout(vk::ImageLayout::GENERAL)),
+            }
+        }
+    }
+    let mut sub = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&refs)];
+    if muestras <= 1 {
+        sub[0] = sub[0].input_attachments(&refs);
+    }
+    if !refs_res.is_empty() {
+        sub[0] = sub[0].resolve_attachments(&refs_res);
+    }
     if prof.is_some() {
         sub[0] = sub[0].depth_stencil_attachment(&ref_prof);
     }
@@ -322,7 +360,8 @@ impl Motor {
             let layout = d.create_pipeline_layout(&lci, None).map_err(err("pl"))?;
             let formatos: Vec<vk::Format> = desc.colores.iter().map(|c| c.0).collect();
             let prof_compat = (desc.formato_prof != vk::Format::UNDEFINED).then_some((desc.formato_prof, [vk::AttachmentLoadOp::LOAD; 2], [true; 2]));
-            let pase = pase_compatible(d, &formatos, &[], &[], prof_compat)?;
+            let muestras = self.ajustar_muestras(desc.muestras);
+            let pase = pase_compatible(d, &formatos, &[], &[], prof_compat, muestras, &[])?;
             let mut modulos = Vec::new();
             let mut stages = Vec::new();
             for k in 0..2 {
@@ -361,7 +400,7 @@ impl Motor {
                 .front(cara(&p.estarcido[0]))
                 .back(cara(&p.estarcido[1]))
                 .max_depth_bounds(1.0);
-            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(muestras));
             let cb: Vec<vk::PipelineColorBlendAttachmentState> = desc
                 .colores
                 .iter()
@@ -425,7 +464,9 @@ impl Motor {
                 })
                 .collect();
             let guardar: Vec<bool> = colores.iter().map(|c| c.guardar).collect();
-            let pase = pase_compatible(d, &formatos, &cargas, &guardar, prof.map(|p| (p.textura.formato, p.cargas, p.guardar)))?;
+            let muestras = t0.muestras.max(1);
+            let resolver: Vec<Option<vk::Format>> = colores.iter().map(|c| c.resolver.map(|r| r.0.formato)).collect();
+            let pase = pase_compatible(d, &formatos, &cargas, &guardar, prof.map(|p| (p.textura.formato, p.cargas, p.guardar)), muestras, &resolver)?;
             // vistas de un nivel y una capa (las de los attachments no pueden abarcar más)
             let mut vistas: Vec<vk::ImageView> = Vec::new();
             for c in colores {
@@ -442,6 +483,14 @@ impl Motor {
                     .map_err(err("vkCreateImageView"))?;
                 vistas.push(v);
             }
+            // colores resueltos, detrás (en el orden de los colores)
+            for c in colores {
+                if let Some((t, nivel, capa)) = c.resolver {
+                    let sr = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(nivel).level_count(1).base_array_layer(capa).layer_count(1);
+                    let v = d.create_image_view(&vk::ImageViewCreateInfo::default().image(t.image).view_type(vk::ImageViewType::TYPE_2D).format(t.formato).subresource_range(sr), None).map_err(err("vkCreateImageView"))?;
+                    vistas.push(v);
+                }
+            }
             let (ancho, alto) = (ancho >> nivel0, alto >> nivel0);
             let (ancho, alto) = (ancho.max(1), alto.max(1));
             let fb = d.create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(pase).attachments(&vistas).width(ancho).height(alto).layers(1), None).map_err(err("vkCreateFramebuffer"))?;
@@ -452,6 +501,7 @@ impl Motor {
             if let Some(p) = prof {
                 limpiar.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: p.limpiar_prof, stencil: p.limpiar_estarcido } });
             }
+            limpiar.resize(vistas.len(), vk::ClearValue::default());
             // descriptores: un set por etapa y dibujo
             let mut tam: HashMap<vk::DescriptorType, u32> = HashMap::new();
             for dib in dibujos {

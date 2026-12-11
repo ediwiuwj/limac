@@ -167,7 +167,7 @@ pub(crate) fn nueva_textura(desc: Id, superficie: Id, plano: u64) -> Id {
     }
     let id = nuevo_id();
     let mut e = Escritor::default();
-    e.u32(id).u32(tipo as u32).u32(formato as u32).u32(ancho as u32).u32(alto as u32).u32(prof.max(1) as u32).u32(niveles.max(1) as u32).u32(capas.max(1) as u32).u32(uso as u32).texto(&ruta).u64(bpr);
+    e.u32(id).u32(tipo as u32).u32(formato as u32).u32(ancho as u32).u32(alto as u32).u32(prof.max(1) as u32).u32(niveles.max(1) as u32).u32(capas.max(1) as u32).u32(uso as u32).texto(&ruta).u64(bpr).u32(muestras.max(1) as u32);
     if let Err(er) = pedir(tipo::TEXTURA, &e.0) {
         registro(&format!("textura {ancho}x{alto} formato {formato}: {er}"));
         return std::ptr::null_mut();
@@ -625,6 +625,9 @@ fn nuevo_pipeline_render(d: Id, error: *mut Id) -> Id {
             }
         }
         e.u32(objc::m0::<u64>(d, "stencilAttachmentPixelFormat") as u32);
+        // muestras por píxel (rasterSampleCount; sampleCount es el nombre antiguo)
+        let muestras: u64 = if responde(d, "rasterSampleCount") { objc::m0(d, "rasterSampleCount") } else if responde(d, "sampleCount") { objc::m0(d, "sampleCount") } else { 1 };
+        e.u32(muestras.max(1) as u32);
     }
     match pedir(tipo::PIPELINE_RENDER, &e.0) {
         Ok(_) => crear(&clases_render().pipeline, PipelineRender { id, visibles, etiqueta: std::ptr::null_mut() }),
@@ -657,6 +660,9 @@ extern "C-unwind" fn cb_render(this: Id, _cmd: Sel, d: Id) -> Id {
     let _ = c;
     let mut colores = Vec::new();
     let mut prof = [0u32; 12];
+    // colores multimuestra que se resuelven (MTLStoreActionMultisampleResolve y StoreAndMultisampleResolve):
+    // (color, textura, nivel, capa)
+    let mut resolver: Vec<(u32, u32, u32, u32)> = Vec::new();
     // SAFETY: d es un MTLRenderPassDescriptor.
     unsafe {
         let cas: Id = objc::m0(d, "colorAttachments");
@@ -666,7 +672,18 @@ extern "C-unwind" fn cb_render(this: Id, _cmd: Sel, d: Id) -> Id {
             let Some(tx) = estado::<Textura>(t) else { continue };
             clases::retener_cb_obj(this, t);
             let cc: MTLClearColor = objc::m0_stret(a, "clearColor");
-            colores.push((tx.id, objc::m0::<u64>(a, "level") as u32, objc::m0::<u64>(a, "slice") as u32, objc::m0::<u64>(a, "loadAction") as u32, objc::m0::<u64>(a, "storeAction") as u32, [cc.r as f32, cc.g as f32, cc.b as f32, cc.a as f32]));
+            let guardar = objc::m0::<u64>(a, "storeAction");
+            // los colores del pase van seguidos (un hueco en Metal se queda fuera): el índice es el de la lista
+            if matches!(guardar, 2 | 3) {
+                let r: Id = objc::m0(a, "resolveTexture");
+                if let Some(rx) = estado::<Textura>(r) {
+                    clases::retener_cb_obj(this, r);
+                    resolver.push((colores.len() as u32, rx.id, objc::m0::<u64>(a, "resolveLevel") as u32, objc::m0::<u64>(a, "resolveSlice") as u32));
+                }
+            }
+            // con MultisampleResolve (2) solo queda lo resuelto: el color multimuestra no se guarda
+            let guardar = (guardar != 0 && guardar != 2) as u32;
+            colores.push((tx.id, objc::m0::<u64>(a, "level") as u32, objc::m0::<u64>(a, "slice") as u32, objc::m0::<u64>(a, "loadAction") as u32, guardar, [cc.r as f32, cc.g as f32, cc.b as f32, cc.a as f32]));
         }
         // profundidad y estarcido (orden::PROF_PASE)
         let da: Id = objc::m0(d, "depthAttachment");
@@ -697,6 +714,12 @@ extern "C-unwind" fn cb_render(this: Id, _cmd: Sel, d: Id) -> Id {
             o.u32(orden::PROF_PASE);
             for x in prof {
                 o.u32(x);
+            }
+        }
+        if !resolver.is_empty() {
+            o.u32(orden::RESOLVER).u32(resolver.len() as u32);
+            for (c, t, nivel, capa) in resolver {
+                o.u32(c).u32(t).u32(nivel).u32(capa);
             }
         }
     }

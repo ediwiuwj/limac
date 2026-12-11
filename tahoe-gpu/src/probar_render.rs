@@ -59,6 +59,7 @@ fn probar_destino(rv: &str, rf: &str, enlazadas: &[String]) -> Res<()> {
         cull: vk::CullModeFlags::NONE,
         horario: true,
         sesgo: false,
+        muestras: 1,
     })?;
     let pos = m.buffer(4096)?;
     let vs: [[f32; 4]; 3] = [[-1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0], [-1.0, 1.0, 0.0, 1.0]];
@@ -69,7 +70,7 @@ fn probar_destino(rv: &str, rf: &str, enlazadas: &[String]) -> Res<()> {
     let mut bien = true;
     for veces in [1usize, 2] {
         let tx = m.textura(64, 64, fmt)?;
-        let colores = [ColorPase { textura: &tx, nivel: 0, capa: 0, carga: Carga::Limpiar([1.0, 0.0, 0.0, 1.0]), guardar: true }];
+        let colores = [ColorPase { textura: &tx, nivel: 0, capa: 0, carga: Carga::Limpiar([1.0, 0.0, 0.0, 1.0]), guardar: true, resolver: None }];
         let dibujo = || {
             let mut rv: HashMap<u32, Enlazado> = HashMap::new();
             rv.insert(0, Enlazado::BufferDesde(&pos, desplazar - desplazar % alin));
@@ -151,6 +152,7 @@ pub fn probar_render(a: Vec<String>) -> Res<()> {
         cull: vk::CullModeFlags::NONE,
         horario: true,
         sesgo: false,
+        muestras: 1,
     })?;
     // vértices: posición (float4) y color (float4)
     let vb = m.buffer(4096)?;
@@ -170,7 +172,7 @@ pub fn probar_render(a: Vec<String>) -> Res<()> {
     }
     let n_colores = f.colores.len().max(1);
     let texturas: Vec<_> = (0..n_colores).map(|_| m.textura(64, 64, fmt)).collect::<Res<_>>()?;
-    let colores: Vec<ColorPase> = texturas.iter().map(|t| ColorPase { textura: t, nivel: 0, capa: 0, carga: Carga::Limpiar([1.0, 0.0, 0.0, 1.0]), guardar: true }).collect();
+    let colores: Vec<ColorPase> = texturas.iter().map(|t| ColorPase { textura: t, nivel: 0, capa: 0, carga: Carga::Limpiar([1.0, 0.0, 0.0, 1.0]), guardar: true, resolver: None }).collect();
     let dib = Dibujo {
         pipeline: &p,
         recursos: [rv, HashMap::new()],
