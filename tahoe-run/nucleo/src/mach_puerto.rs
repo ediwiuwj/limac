@@ -113,6 +113,25 @@ pub fn destroy_allowed(p: Sport, caller: i32) -> i32 {
     else if p.guarded != 0 {4} else {0}
 }
 
+/// Elige el siguiente miembro listo de un conjunto de puertos en turno rotatorio
+/// (*round-robin*) a partir de `cursor`, evitando que un puerto con tráfico constante
+/// (p. ej. el despertador de actualización de pantalla en WindowServer) mate de hambre
+/// a los puertos creados después (clientes como `loginwindow`, `Dock` o `Finder`).
+/// Devuelve `(indice_elegido, siguiente_cursor)`.
+pub fn siguiente_en_conjunto(cursor: u32, hw: usize, mut listo: impl FnMut(usize) -> bool) -> Option<(usize, u32)> {
+    if hw == 0 {
+        return None;
+    }
+    let inicio = (cursor as usize) % hw;
+    for paso in 0..hw {
+        let idx = (inicio + paso) % hw;
+        if listo(idx) {
+            return Some((idx, ((idx + 1) % hw) as u32));
+        }
+    }
+    None
+}
+
 const _: () = {
     use core::mem::{size_of, align_of, offset_of};
     assert!(size_of::<Sport>() == 208 && align_of::<Sport>() == 8);
@@ -353,5 +372,20 @@ mod tests {
         let g = guard(g.port, 2, 42, 0, 0);
         assert_eq!(g.error, 0); assert_eq!(g.port.ctx, 42);
         assert_eq!(g.port.strict_guard, 0);
+    }
+    #[test]
+    fn conjunto_turna_miembros_sin_matar_de_hambre() {
+        assert_eq!(siguiente_en_conjunto(0, 0, |_| true), None);
+        assert_eq!(siguiente_en_conjunto(0, 5, |_| false), None);
+        // Dos puertos listos en índices 1 y 4: deben alternarse en cada recepción.
+        let listo = |i: usize| i == 1 || i == 4;
+        let (a, c1) = siguiente_en_conjunto(0, 6, listo).unwrap();
+        assert_eq!((a, c1), (1, 2));
+        let (b, c2) = siguiente_en_conjunto(c1, 6, listo).unwrap();
+        assert_eq!((b, c2), (4, 5));
+        let (c, c3) = siguiente_en_conjunto(c2, 6, listo).unwrap();
+        assert_eq!((c, c3), (1, 2));
+        // Cursor fuera de rango se ajusta con módulo sin pánico.
+        assert_eq!(siguiente_en_conjunto(99, 6, listo), Some((4, 5)));
     }
 }

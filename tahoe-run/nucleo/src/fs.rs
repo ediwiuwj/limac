@@ -1297,9 +1297,20 @@ pub fn mwl_resolver_entrada(
 /// Selector `AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF` de `__mac_syscall("AMFI", 90, arg)`.
 pub const AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF: i32 = 90;
 
-/// Selectores de extensiones de `__mac_syscall("Sandbox", call, arg)`.
+/// Selectores de `__mac_syscall("Sandbox", call, arg)`.
+pub const SANDBOX_SYSCALL_SET_PROFILE: i32 = 0;
+pub const SANDBOX_SYSCALL_CHECK: i32 = 2;
 pub const SANDBOX_SYSCALL_EXTENSION_ISSUE: i32 = 5;
 pub const SANDBOX_SYSCALL_EXTENSION_CONSUME: i32 = 6;
+
+/// Resultado que escribe `__mac_syscall("Sandbox", SANDBOX_SYSCALL_CHECK, arg)` en `*arg.result`:
+/// - `op_ptr == 0` (`sandbox_check(pid, NULL, 0)`): `1` si el proceso entró en sandbox (`SET_PROFILE`), `0` si no.
+///   `libxpc.dylib` (`__xpc_objc_main`) aborta con `ud2` si un servicio XPC que pidió sandbox recibe `0`.
+/// - `op_ptr != 0` (comprobación de una operación concreta): `0` (permitida).
+#[must_use]
+pub const fn sandbox_check_resultado(esta_en_sandbox: bool, op_ptr: u64) -> u64 {
+    if op_ptr == 0 && esta_en_sandbox { 1 } else { 0 }
+}
 
 /// Formatea un token de extensión de sandbox compatible con Darwin en `dst` (terminado en NUL)
 /// y devuelve el número de bytes escritos (incluyendo el NUL final).
@@ -1663,6 +1674,11 @@ mod tests {
         let ng = sandbox_formatear_token(b"com.apple.mach", 3, b"com.apple.test", &mut tok);
         assert!(ng > 80 && tok[ng - 1] == 0);
         assert!(core::str::from_utf8(&tok[..ng - 1]).unwrap().ends_with(";com.apple.mach;com.apple.test"));
+
+        assert_eq!(sandbox_check_resultado(false, 0), 0);
+        assert_eq!(sandbox_check_resultado(true, 0), 1);
+        assert_eq!(sandbox_check_resultado(true, 0x1000), 0);
+        assert_eq!(sandbox_check_resultado(false, 0x1000), 0);
     }
 
     #[test]

@@ -22,8 +22,9 @@ use super::fs::{
     KNOWN_BULK_COMMON, KNOWN_BULK_FILE, KNOWN_VOL_ATTRS, KNOWN_VOL_COMMON, LINUX_DISK_MINOR,
     LINUX_MOUNT_GUEST, LinuxRootMode, MAX_OVERLAYS, METAL_GUEST, MNT_DONTBROWSE, MNT_DOVOLFS,
     MNT_JOURNALED, MNT_LOCAL, MNT_MULTILABEL, MNT_NODEV, MNT_NOSUID, MNT_RDONLY, MNT_ROOTFS,
-    MNT_UPDATE, ROOT_VOLUME_MINOR, SANDBOX_SYSCALL_EXTENSION_CONSUME,
-    SANDBOX_SYSCALL_EXTENSION_ISSUE, accessx_a_modo, amfi_dyld_policy_flags,
+    MNT_UPDATE, ROOT_VOLUME_MINOR, SANDBOX_SYSCALL_CHECK, SANDBOX_SYSCALL_EXTENSION_CONSUME,
+    SANDBOX_SYSCALL_EXTENSION_ISSUE, SANDBOX_SYSCALL_SET_PROFILE, accessx_a_modo, amfi_dyld_policy_flags,
+    sandbox_check_resultado,
     codificar_dirent_darwin, darwin_dev_calc, decodificar_fstore, dividir_padre_nombre,
     emu_disk_node, es_host_passthrough, fid_hash, filtrar_listxattr, flock_tipo_a_darwin,
     flock_tipo_a_linux, indice_sysvol_en_host, linux_major, linux_makedev, linux_minor,
@@ -4698,8 +4699,37 @@ unsafe extern "C" fn bsd_mac_syscall(c: *mut Ctx) -> c_long {
         }
         return 0;
     }
-    if &pol[..pol_len] == b"Sandbox" && a2 != 0 {
-        if a1 == SANDBOX_SYSCALL_EXTENSION_ISSUE {
+    if &pol[..pol_len] == b"Sandbox" {
+        if a1 == SANDBOX_SYSCALL_SET_PROFILE {
+            // SAFETY: `getpid` no tiene precondiciones.
+            crate::port_ffi::proc_set_sandboxed(unsafe { crate::runtime_ffi::getpid() });
+            return 0;
+        }
+        if a1 == SANDBOX_SYSCALL_CHECK && a2 != 0 {
+            // Estructura de `libsystem_sandbox.dylib` `_sandbox_check`:
+            // +0x00: `result_ptr` (*mut u64), +0x08: `target_pid` (i64), +0x10: `operation` (*const c_char).
+            let Ok(result_ptr) = leer_u64(a2) else {
+                return -D_EFAULT;
+            };
+            let Ok(target_pid_raw) = leer_u64(a2.wrapping_add(8)) else {
+                return -D_EFAULT;
+            };
+            let Ok(op_ptr) = leer_u64(a2.wrapping_add(16)) else {
+                return -D_EFAULT;
+            };
+            if result_ptr != 0 {
+                let tpid = target_pid_raw as i32;
+                // SAFETY: `getpid` no tiene precondiciones.
+                let pid_q = if tpid <= 0 { unsafe { crate::runtime_ffi::getpid() } } else { tpid };
+                let esta = crate::port_ffi::proc_is_sandboxed(pid_q);
+                let val = sandbox_check_resultado(esta, op_ptr);
+                if escribir_u64(result_ptr, val).is_err() {
+                    return -D_EFAULT;
+                }
+            }
+            return 0;
+        }
+        if a2 != 0 && a1 == SANDBOX_SYSCALL_EXTENSION_ISSUE {
             // 7 palabras en `a2`: { class*, kind, data*, flags, token_out*, pid, pid_ver }
             let Ok(class_ptr) = leer_u64(a2) else {
                 return -D_EFAULT;
@@ -4734,7 +4764,7 @@ unsafe extern "C" fn bsd_mac_syscall(c: *mut Ctx) -> c_long {
             }
             return 0;
         }
-        if a1 == SANDBOX_SYSCALL_EXTENSION_CONSUME {
+        if a2 != 0 && a1 == SANDBOX_SYSCALL_EXTENSION_CONSUME {
             // 3 palabras en `a2`: { token*, len, handle_out* }
             if let Ok(handle_out) = leer_u64(a2.wrapping_add(16)) {
                 if handle_out != 0 && escribir_u64(handle_out, 1).is_err() {

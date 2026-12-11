@@ -2354,6 +2354,15 @@ fn mtr_on() -> bool {
 /// # Safety
 /// `c` es un puntero válido a `struct ctx` entregado por el despachador SIGSYS.
 unsafe extern "C" fn mach_msg2(c: *mut Ctx) -> c_long {
+    // Solo diagnóstico cuando TAHOE_IOKIT está activo: guarda `rbp` del invitado para `registrar_llamadores`.
+    if iokit_ffi::io_trace_on() {
+        // SAFETY: `c` válido; `uc` es el `ucontext_t*` de la trampa (gregs en el offset 40, RBP es el índice 10).
+        unsafe {
+            let uc = (*c).uc;
+            let rbp = if uc.is_null() { 0 } else { uc.cast::<u8>().add(40).cast::<u64>().add(10).read() };
+            iokit_ffi::RBP_INVITADO.store(rbp, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // SAFETY: `c` válido; lectura de argumentos de la trampa 47.
     let (a0, options, a2, a3, a4, a5, arg6) = unsafe {
         ((*c).a[0], (*c).a[1], (*c).a[2], (*c).a[3], (*c).a[4], (*c).a[5], ctx_arg(c, 6))

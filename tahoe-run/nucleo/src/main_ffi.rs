@@ -30,7 +30,8 @@ use crate::runtime::{
     buscar_seccion_all_image_info, codificar_rusage_info, emulate_sidt_decodificar,
     es_lib_cpu_sidt, es_subcache_nombre,
     guest_strip_root, parsear_macho_hdr64, parsear_proc_status,
-    patch_cpu_sidt_match, put_bsdinfo, put_bsdshortinfo, resolve_skip, round_up, watch_path_args,
+    patch_cpu_sidt_match, patch_skylight_capture_uaf_match, put_bsdinfo, put_bsdshortinfo,
+    resolve_skip, round_up, watch_path_args,
     ProcInfoSnap, SlideInfo2, PAGE, REG_EFL, REG_R10, REG_R8, REG_R9, REG_RAX, REG_RBP, REG_RDI,
     REG_RDX, REG_RIP, REG_RSI, REG_RSP,
 };
@@ -2961,8 +2962,15 @@ unsafe extern "C" fn bsd_os_fault_with_payload(c: *mut Ctx) -> c_long {
 }
 
 unsafe extern "C" fn bsd_terminate_with_payload(c: *mut Ctx) -> c_long {
-    // SAFETY: vuelca el motivo y los marcos antes de abortar con código 134.
+    // SAFETY: `terminate_with_payload(pid, ns, code, payload, len, reason, flags)` termina
+    // al proceso destino `a[0]` (p. ej. `runningboardd` matando una extensión por watchdog),
+    // no al invocador. Solo aborta el proceso actual si `target == getpid()`.
     unsafe {
+        let target = (*c).a[0] as c_int;
+        if target <= 0 {
+            return -D_EINVAL;
+        }
+        let me = getpid();
         show_payload(
             c"terminate_with_payload".as_ptr(),
             (*c).a[1],
@@ -2971,8 +2979,17 @@ unsafe extern "C" fn bsd_terminate_with_payload(c: *mut Ctx) -> c_long {
             (*c).a[4],
             (*c).a[5],
         );
-        show_frames(c);
-        _exit(134);
+        logf_(c"  === terminate_with_payload: origen=%d destino=%d\n".as_ptr(), me, target);
+        if target == me {
+            show_frames(c);
+            _exit(134);
+        }
+        let r = kill(target, 9);
+        if r < 0 {
+            -c_long::from(darwin_errno(host_errno()))
+        } else {
+            0
+        }
     }
 }
 
@@ -4467,6 +4484,81 @@ fn patch_cpu_number() {
     }
 }
 
+fn patch_skylight_capture_uaf() {
+    // SAFETY: recorre la tabla de imágenes de la caché mapeada en `CACHE_BASE`, localiza
+    // `SkyLight` y corrige el uso tras liberación en `CaptureSurfacePopulateWithArray` (modo CPU).
+    unsafe {
+        let io = ((CACHE_BASE + 0x1c0) as usize as *const u32).read();
+        let ic = ((CACHE_BASE + 0x1c4) as usize as *const u32).read();
+        let limit = ic.min(10_000);
+        for i in 0..limit {
+            let entry = CACHE_BASE + u64::from(io) + u64::from(i) * 32;
+            let mh = (entry as usize as *const u64).read();
+            let path_off = ((entry + 24) as usize as *const u32).read();
+            let path_ptr = (CACHE_BASE + u64::from(path_off)) as usize as *const c_char;
+            if !cstr_bytes(path_ptr).ends_with(b"/SkyLight.framework/Versions/A/SkyLight") {
+                continue;
+            }
+            if (mh as usize as *const u32).read() != 0xfeed_facf {
+                break;
+            }
+            let ncmds = ((mh + 16) as usize as *const u32).read();
+            let mut lc = mh + 32;
+            for _ in 0..ncmds {
+                let cmd = (lc as usize as *const u32).read();
+                let cmdsize = ((lc + 4) as usize as *const u32).read();
+                if cmd == LC_SEGMENT_64 {
+                    let sg = (lc as usize as *const Seg64).read_unaligned();
+                    if cstr_slice_to_bytes(&sg.segname) == b"__TEXT" {
+                        let a = sg.vmaddr as usize as *mut u8;
+                        let n = sg.vmsize as usize;
+                        let mut off = 0usize;
+                        while off + 36 <= n {
+                            if *a.add(off) == 0x49
+                                && *a.add(off + 1) == 0x89
+                                && *a.add(off + 2) == 0x47
+                                && *a.add(off + 3) == 0x30
+                            {
+                                let win = core::slice::from_raw_parts(a.add(off), 36);
+                                if let Some(repl) = patch_skylight_capture_uaf_match(win) {
+                                    let va = sg.vmaddr + off as u64;
+                                    let pg = va & !(PAGE - 1);
+                                    if mprotect(
+                                        pg as usize as *mut c_void,
+                                        (PAGE * 2) as usize,
+                                        PROT_READ | PROT_WRITE | PROT_EXEC,
+                                    ) == 0
+                                    {
+                                        ptr::copy_nonoverlapping(
+                                            repl.as_ptr(),
+                                            a.add(off),
+                                            repl.len(),
+                                        );
+                                        mprotect(
+                                            pg as usize as *mut c_void,
+                                            (PAGE * 2) as usize,
+                                            PROT_READ | PROT_EXEC,
+                                        );
+                                        logf_(
+                                            c"    SkyLight: parcheado uso tras liberación en CaptureSurfacePopulateWithArray (0x%lx)\n"
+                                                .as_ptr(),
+                                            va,
+                                        );
+                                    }
+                                    return;
+                                }
+                            }
+                            off += 1;
+                        }
+                    }
+                }
+                lc += u64::from(cmdsize);
+            }
+            break;
+        }
+    }
+}
+
 // =========================================================================
 // Salto a `dyld` y `main` (solo en el binario final, no en `cargo test`)
 // =========================================================================
@@ -4563,6 +4655,9 @@ pub unsafe extern "C" fn main(
         map_cache(cache);
         fase(&mut nft);
         patch_cpu_number();
+        if cstr_bytes(exe).ends_with(b"/WindowServer") {
+            patch_skylight_capture_uaf();
+        }
         fase(&mut nft);
         logf_(c"tahoe-run: caché mapeada en 0x%lx\n".as_ptr(), CACHE_BASE);
         setup_commpage();

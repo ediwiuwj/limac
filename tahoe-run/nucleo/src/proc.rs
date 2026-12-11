@@ -359,8 +359,33 @@ pub const fn normalizar_prioridad(prio: i32) -> i32 {
     }
 }
 
+/// Último valor de la línea `NSpid:` de `/proc/<pid>/task/<tid>/status`: el identificador del hilo en el espacio de
+/// PID más interno (el de macOS). `/proc` puede estar montado desde el espacio de fuera, y `tgkill` interpreta los
+/// identificadores en el del llamador.
+pub fn nspid_ultimo(status: &[u8]) -> Option<i64> {
+    let ini = status.windows(6).position(|w| w == b"NSpid:")? + 6;
+    let linea = &status[ini..];
+    let linea = &linea[..linea.iter().position(|&b| b == b'\n').unwrap_or(linea.len())];
+    let ult = linea.split(|b| *b == b' ' || *b == b'\t').filter(|c| !c.is_empty()).last()?;
+    let mut v: i64 = 0;
+    for &b in ult {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+    }
+    Some(v)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nspid_toma_el_espacio_mas_interno() {
+        assert_eq!(super::nspid_ultimo(b"Name:\ttahoe-run\nNSpid:\t2090920\t280\nNSsid:\t1\n"), Some(280));
+        assert_eq!(super::nspid_ultimo(b"NSpid:\t77\n"), Some(77));
+        assert_eq!(super::nspid_ultimo(b"Pid:\t5\n"), None);
+    }
+
     use super::*;
 
     #[test]

@@ -18,18 +18,19 @@ use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
 use core::mem;
 use core::ptr;
 use core::slice;
-use core::sync::atomic::{AtomicI8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI8, AtomicI32, AtomicU32, Ordering};
 
 use super::candado;
 use super::fs::{LINUX_MOUNT_GUEST, LinuxRootMode};
 use super::iokit::{
     AGDC_PIPELINE_CAP_SIZE, FB_BPR, FB_H, FB_MODE, FB_SHMEM_SIZE, FB_VRAM, FB_W,
     K_IO_RETURN_BAD_ARGUMENT, K_IO_RETURN_NO_DEVICE, K_IO_RETURN_NO_MEMORY, K_IO_RETURN_NOT_FOUND,
-    K_IO_RETURN_UNSUPPORTED, PL_DT, PL_POWER, PL_SERVICE, agdc_gpu_capability,
-    agdc_logical_device_caps, agdc_pipeline_caps, agdc_vendor_info, base64_decode_byte,
-    dp_async_complete_msg, edid_make, efi_guid, ent_conforms_str, es_clave_match_ignorada,
-    fb_cursor_shmem_size, io_name_of, parse_dp_tx_end, parsear_gpu_env, parsear_hex_par,
-    parsear_u64_auto, plane_of_bytes,
+    K_IO_RETURN_UNSUPPORTED, PL_DT, PL_POWER, PL_SERVICE, SF_MAX_PLANES, SfPlane,
+    agdc_gpu_capability, agdc_logical_device_caps, agdc_pipeline_caps, agdc_vendor_info,
+    base64_decode_byte, dp_async_complete_msg, dp_vbl_msg, edid_make, efi_guid, ent_conforms_str,
+    es_clave_match_ignorada, fb_cursor_shmem_size, io_name_of, parse_dp_tx_end, parsear_gpu_env,
+    parsear_hex_par, parsear_u64_auto, plane_of_bytes, sf_crear, sf_escribir_plano,
+    sf_liberar_ref, sf_plano_normalizar, sf_use_count_paso,
 };
 use super::iokit_linux::{
     BateriaLinux, es_bloque_linux_visible, parsear_bateria_sysfs, parsear_meminfo_bytes,
@@ -37,9 +38,39 @@ use super::iokit_linux::{
 };
 use super::mach_mig;
 use super::runtime_ffi::{
-    Cerrojo, __errno_location, alloc_port, escribir_invitado, getpid, leer_invitado, logf_,
-    trace_all, trace_file_on,
+    Cerrojo, KO_IOSURFACE, __errno_location, alloc_port, escribir_invitado, getpid, kobj_free, kobj_lookup,
+    kobj_make, leer_invitado, logf_, trace_all, trace_file_on,
 };
+
+/// `rbp` del invitado en la última `mach_msg2` (solo para diagnóstico; puede mezclarse entre hilos).
+pub(crate) static RBP_INVITADO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Registra hasta 8 direcciones de retorno del invitado siguiendo la cadena de `rbp`.
+fn registrar_llamadores() {
+    let mut fp = RBP_INVITADO.load(Ordering::Relaxed);
+    // SAFETY: formato literal.
+    unsafe { logf_(c"    iokit: <%d> llamadores:".as_ptr(), pid_actual()) };
+    for _ in 0..8 {
+        let mut fr = [0u8; 16];
+        if fp == 0 || leer_invitado(fp, &mut fr).is_err() {
+            break;
+        }
+        let sig = u64::from_le_bytes(fr[0..8].try_into().unwrap());
+        let ret = u64::from_le_bytes(fr[8..16].try_into().unwrap());
+        // SAFETY: formato literal.
+        unsafe { logf_(c" 0x%llx".as_ptr(), ret) };
+        if sig <= fp {
+            break;
+        }
+        fp = sig;
+    }
+    // SAFETY: formato literal.
+    unsafe { logf_(c"\n".as_ptr()) };
+}
+
+unsafe extern "C" {
+    fn nanosleep(req: *const candado::Timespec, rem: *mut candado::Timespec) -> c_int;
+}
 
 /// Cabecera Mach LP64 (`mach_msg_header_t`, 24 bytes) compartida con `mach_ffi.rs`.
 #[repr(C)]
@@ -62,10 +93,12 @@ const O_RDWR: c_int = 2;
 const O_CREAT: c_int = 0o100;
 const O_DIRECTORY: c_int = 0o200000;
 const O_CLOEXEC: c_int = 0o2000000;
+const PROT_NONE: c_int = 0;
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_SHARED: c_int = 0x01;
 const MAP_PRIVATE: c_int = 0x02;
+const MAP_FIXED: c_int = 0x10;
 const MAP_ANONYMOUS: c_int = 0x20;
 const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
 const AF_UNIX: u16 = 1;
@@ -940,6 +973,8 @@ fn bin_parse(p: &[u8]) -> *mut Val {
     }
     let mut st = [Frame { v: ptr::null_mut(), left: 0, isdict: false, key: ptr::null_mut() }; 64];
     let mut sp = 0usize;
+    let mut objs = [ptr::null_mut::<Val>(); 512];
+    let mut nobjs = 0usize;
     let mut root: *mut Val = ptr::null_mut();
     loop {
         if pos + 4 > p.len() {
@@ -950,6 +985,7 @@ fn bin_parse(p: &[u8]) -> *mut Val {
         let ty = k & 0x7f00_0000;
         let n = (k & 0x00ff_ffff) as usize;
         let mut coll = false;
+        let is_ref = ty == 0x0c00_0000;
         let o = match ty {
             OSS_DICT => {
                 coll = true;
@@ -994,11 +1030,19 @@ fn bin_parse(p: &[u8]) -> *mut Val {
                 obj
             }
             OSS_BOOL => v_bool(n != 0),
-            0x0c00_0000 => v_bool(false),
+            // kOSSerializeObject: referencia por índice 0-based a un objeto ya deserializado
+            // (p. ej. IOSurfaceWidth == IOSurfaceHeight compartiendo el mismo CFNumber).
+            0x0c00_0000 => {
+                if n < nobjs { objs[n] } else { ptr::null_mut() }
+            }
             _ => return root,
         };
         if o.is_null() {
             return root;
+        }
+        if !is_ref && nobjs < objs.len() {
+            objs[nobjs] = o;
+            nobjs += 1;
         }
         if root.is_null() {
             root = o;
@@ -1398,11 +1442,18 @@ struct SfResult {
     plane: [[u8; 0x98]; 20],
 }
 
+/// Desplazamiento de las marcas de tiempo indexadas dentro de la página compartida de cada superficie.
+const SF_MARCAS_OFF: u64 = 0xf00;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SfEnt {
     id: u32,
     used: u32,
+    owner: i32,
+    refs: u32,
+    port: u32,
+    _pad: u32,
     alloc: u64,
     width: u64,
     height: u64,
@@ -1411,11 +1462,16 @@ struct SfEnt {
     bpe: u16,
     ew: u8,
     eh: u8,
+    nplanes: u32,
+    _pad2: u32,
+    planes: [SfPlane; SF_MAX_PLANES],
 }
 
 #[repr(C)]
 struct SfTable {
     next_id: AtomicU32,
+    ports_created: AtomicU32,
+    ports_freed: AtomicU32,
     pad: u32,
     e: [SfEnt; SF_MAX],
 }
@@ -1437,6 +1493,7 @@ const _: () = {
     assert!(mem::offset_of!(SfResult, format) == 0x48);
     assert!(mem::offset_of!(SfResult, planes) == 0x58);
     assert!(mem::offset_of!(SfResult, bpe) == 0x60);
+    assert!(mem::size_of::<SfEnt>() == 264);
 };
 
 // ------------------------------------------------------------------ estado del registro y colas HID
@@ -1570,6 +1627,9 @@ struct IoObj {
     dp_tx_rref: [u64; 8],
     dp_vbl_wake: u32,
     dp_vbl_rref: [u64; 8],
+    dp_vbl_ultimo: u64,
+    dp_vbl_cuenta: u64,
+    dp_ultima_sf: u32,
 }
 
 impl IoObj {
@@ -1592,6 +1652,9 @@ impl IoObj {
             dp_tx_rref: [0; 8],
             dp_vbl_wake: 0,
             dp_vbl_rref: [0; 8],
+            dp_vbl_ultimo: 0,
+            dp_vbl_cuenta: 0,
+            dp_ultima_sf: 0,
         }
     }
 }
@@ -1627,6 +1690,7 @@ struct IoState {
     seen_iosurf_trap: u64,
     seen_agdc: u64,
     seen_dp: u64,
+    seen_surf: u64,
     dp_presents: u64,
     gw_shown: bool,
     fb_attr_seen: [u32; 32],
@@ -1660,13 +1724,14 @@ static IO_LOCK: Cerrojo<IoState> = Cerrojo::nuevo(IoState {
     seen_iosurf_trap: 0,
     seen_agdc: 0,
     seen_dp: 0,
+    seen_surf: 0,
     dp_presents: 0,
     gw_shown: false,
     fb_attr_seen: [0; 32],
     fb_attr_nseen: 0,
 });
 
-fn io_trace_on() -> bool {
+pub(crate) fn io_trace_on() -> bool {
     static CACHE: AtomicI8 = AtomicI8::new(-1);
     let v = CACHE.load(Ordering::Relaxed);
     if v >= 0 {
@@ -1707,6 +1772,50 @@ fn shm_file(what: &[u8], size: usize, reset: bool) -> *mut u8 {
     // SAFETY: cierra `fd`.
     unsafe { close(fd) };
     if m == MAP_FAILED { ptr::null_mut() } else { m }
+}
+
+/// Proyecta un archivo compartido en `/dev/shm` rodeado por páginas de guarda (`PROT_NONE`)
+/// para aislar tablas internas del emulador (como `SfTable`) frente a desbordamientos del
+/// invitado en proyecciones adyacentes.
+fn shm_file_guarded(what: &[u8], size: usize, reset: bool) -> *mut u8 {
+    const GUARD: usize = 64 * 1024;
+    let mut p = [0u8; 128];
+    fb_path(&mut p, what);
+    // SAFETY: `p` termina en NUL.
+    let fd = unsafe { open(p.as_ptr().cast(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600 as c_uint) };
+    if fd < 0 {
+        return ptr::null_mut();
+    }
+    let cur_sz = fstat_size(fd).unwrap_or(0) as usize;
+    if reset || cur_sz != size {
+        // SAFETY: `fd` abierto en lectura/escritura.
+        let ok = unsafe { ftruncate(fd, 0) == 0 && ftruncate(fd, size as i64) == 0 };
+        if !ok {
+            // SAFETY: cierra `fd`.
+            unsafe { close(fd) };
+            return ptr::null_mut();
+        }
+    }
+    let aligned = (size + 4095) & !4095usize;
+    let total = GUARD + aligned + GUARD;
+    // SAFETY: reserva rango con páginas de guarda `PROT_NONE` delante y detrás.
+    let base = unsafe { mmap(ptr::null_mut(), total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+    if base == MAP_FAILED {
+        // SAFETY: cierra `fd`.
+        unsafe { close(fd) };
+        return ptr::null_mut();
+    }
+    // SAFETY: coloca el mapeo compartido dentro del hueco reservado.
+    let m = unsafe { mmap(base.add(GUARD), size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) };
+    // SAFETY: cierra `fd`.
+    unsafe { close(fd) };
+    if m == MAP_FAILED {
+        // SAFETY: libera la reserva si falló el `MAP_FIXED`.
+        unsafe { munmap(base.cast(), total) };
+        ptr::null_mut()
+    } else {
+        m
+    }
 }
 
 // ------------------------------------------------------------------ helpers sobre IoState
@@ -3581,7 +3690,7 @@ impl IoState {
 
     fn sf_table(&mut self) -> *mut SfTable {
         if self.sf_tab.is_null() {
-            let p = shm_file(b"surfaces", mem::size_of::<SfTable>(), false).cast::<SfTable>();
+            let p = shm_file_guarded(b"surfaces", mem::size_of::<SfTable>(), false).cast::<SfTable>();
             if !p.is_null() {
                 // SAFETY: `next_id` en tabla compartida `SfTable`; si es 0 inicializamos a 1.
                 unsafe {
@@ -3601,10 +3710,11 @@ impl IoState {
                 return ptr::null_mut();
             }
         }
+        let size = (e.alloc as usize) + 4096;
         let k = (e.id as usize) % SF_MAX;
         // SAFETY: `k < SF_MAX` y `self.sf_maps` asignado.
         let slot = unsafe { &mut *self.sf_maps.add(k) };
-        if slot.id == e.id && !slot.m.is_null() {
+        if slot.id == e.id && !slot.m.is_null() && slot.size >= size {
             return slot.m;
         }
         let mut db = [0u8; 24];
@@ -3617,7 +3727,6 @@ impl IoState {
         if fd < 0 {
             return ptr::null_mut();
         }
-        let size = (e.alloc as usize) + 4096;
         if (fstat_size(fd).unwrap_or(0) as usize) < size {
             // SAFETY: amplía el archivo compartido al tamaño requerido.
             if unsafe { ftruncate(fd, size as i64) } != 0 {
@@ -4621,6 +4730,59 @@ unsafe fn sf_num(d: *const Val, k: &[u8], def: u64) -> u64 {
     def
 }
 
+unsafe fn sf_num_opt(d: *const Val, k: &[u8]) -> Option<u64> {
+    if d.is_null() {
+        return None;
+    }
+    // SAFETY: `d` válido.
+    let v = unsafe { v_get(d, k) };
+    if !v.is_null() {
+        // SAFETY: `v` válido.
+        unsafe {
+            if (*v).t == V_NUM {
+                return Some((*v).n);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn sf_log_dict(d: *const Val, prefijo: *const c_char) {
+    if d.is_null() || unsafe { (*d).t } != V_DICT {
+        return;
+    }
+    let cnt = unsafe { (*d).cnt };
+    for i in 0..cnt {
+        let k = unsafe { *(*d).key.add(i) };
+        let v = unsafe { *(*d).kid.add(i) };
+        if k.is_null() || v.is_null() {
+            continue;
+        }
+        unsafe {
+            match (*v).t {
+                V_NUM => logf_(c"    iokit:   %s%s = %llu (0x%llx)\n".as_ptr(), prefijo, k, (*v).n, (*v).n),
+                V_BOOL => logf_(c"    iokit:   %s%s = bool(%llu)\n".as_ptr(), prefijo, k, (*v).n),
+                V_STR | V_SYM => logf_(c"    iokit:   %s%s = \"%s\"\n".as_ptr(), prefijo, k, (*v).s),
+                V_ARRAY => {
+                    logf_(c"    iokit:   %s%s = array[%zu]\n".as_ptr(), prefijo, k, (*v).cnt);
+                    for j in 0..(*v).cnt.min(8) {
+                        let elem = *(*v).kid.add(j);
+                        if !elem.is_null() && (*elem).t == V_DICT {
+                            logf_(c"    iokit:     [%zu]:\n".as_ptr(), j);
+                            sf_log_dict(elem, c"      ".as_ptr());
+                        }
+                    }
+                }
+                V_DICT => {
+                    logf_(c"    iokit:   %s%s = dict[%zu]\n".as_ptr(), prefijo, k, (*v).cnt);
+                    sf_log_dict(v, c"    ".as_ptr());
+                }
+                _ => logf_(c"    iokit:   %s%s = tipo(%d len=%zu)\n".as_ptr(), prefijo, k, (*v).t, (*v).slen),
+            }
+        }
+    }
+}
+
 fn sf_fill(st: &mut IoState, e: &SfEnt, out: &mut [u8; 4096], want: usize) -> Result<usize, i32> {
     let m = st.sf_map(e);
     if m.is_null() {
@@ -4630,6 +4792,9 @@ fn sf_fill(st: &mut IoState, e: &SfEnt, out: &mut [u8; 4096], want: usize) -> Re
     let mut r: SfResult = unsafe { mem::zeroed() };
     r.base = m as usize as u64;
     r.shared = (m as usize as u64).wrapping_add(e.alloc);
+    // Desplazamiento 0x10: puntero a las 5 marcas de tiempo indexadas (`IOSurfaceClientGetIndexedTimestamp` lee
+    // `[r10 + 8 * i]` sin comprobar nulo). Viven en la página compartida que sigue a los píxeles.
+    r.r10 = r.shared.wrapping_add(SF_MARCAS_OFF);
     r.id = e.id;
     r.alloc = e.alloc;
     r.width = e.width;
@@ -4639,6 +4804,11 @@ fn sf_fill(st: &mut IoState, e: &SfEnt, out: &mut [u8; 4096], want: usize) -> Re
     r.bpe = e.bpe;
     r.ew = e.ew;
     r.eh = e.eh;
+    let np = (e.nplanes as usize).min(SF_MAX_PLANES);
+    r.planes = np as u32;
+    for i in 0..np {
+        sf_escribir_plano(&mut r.plane[i], &e.planes[i]);
+    }
     let n = want.min(mem::size_of::<SfResult>());
     // SAFETY: `r` está completamente inicializado.
     let bytes = unsafe { slice::from_raw_parts((&r as *const SfResult).cast::<u8>(), n) };
@@ -4659,17 +4829,57 @@ fn uc_iosurface(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
             }
             let d = if c.inband.is_empty() { ptr::null_mut() } else { any_parse(c.inband) };
             // SAFETY: `d` nulo o `Val` recién construido.
-            let (w, h, bpe, ew, eh, fmt, bpr, mut alloc) = unsafe {
+            let (w, h, bpe, ew, eh, fmt, bpr, mut alloc, nplanes, planes) = unsafe {
                 let w = sf_num(d, b"IOSurfaceWidth", 0);
                 let h = sf_num(d, b"IOSurfaceHeight", 0);
                 let bpe = sf_num(d, b"IOSurfaceBytesPerElement", 4) as u16;
                 let ew = sf_num(d, b"IOSurfaceElementWidth", 1) as u8;
                 let eh = sf_num(d, b"IOSurfaceElementHeight", 1) as u8;
                 let fmt = sf_num(d, b"IOSurfacePixelFormat", 0) as u32;
-                let def_bpr = (w.saturating_mul(u64::from(bpe)) + 63) & !63u64;
+                let mut planes = [SfPlane::default(); SF_MAX_PLANES];
+                let mut nplanes = 0u32;
+                let mut planes_end = 0u64;
+                if !d.is_null() {
+                    let pi = v_get(d, b"IOSurfacePlaneInfo");
+                    if !pi.is_null() && (*pi).t == V_ARRAY && (*pi).cnt > 0 {
+                        let mut cursor = 0u64;
+                        let n = (*pi).cnt.min(SF_MAX_PLANES);
+                        for i in 0..n {
+                            let pd = *(*pi).kid.add(i);
+                            if pd.is_null() || (*pd).t != V_DICT {
+                                continue;
+                            }
+                            let pw = sf_num(pd, b"IOSurfacePlaneWidth", w);
+                            let ph = sf_num(pd, b"IOSurfacePlaneHeight", h);
+                            let pbpe = sf_num(pd, b"IOSurfacePlaneBytesPerElement", u64::from(bpe)) as u16;
+                            let pew = sf_num(pd, b"IOSurfacePlaneElementWidth", u64::from(ew)) as u8;
+                            let peh = sf_num(pd, b"IOSurfacePlaneElementHeight", u64::from(eh)) as u8;
+                            let pbpr = sf_num_opt(pd, b"IOSurfacePlaneBytesPerRow");
+                            let psize = sf_num_opt(pd, b"IOSurfacePlaneSize");
+                            let poff = sf_num_opt(pd, b"IOSurfacePlaneOffset");
+                            let (pl, fin) = sf_plano_normalizar(pw, ph, pbpe, pew, peh, pbpr, psize, poff, cursor);
+                            planes[nplanes as usize] = pl;
+                            nplanes += 1;
+                            cursor = fin;
+                            if fin > planes_end {
+                                planes_end = fin;
+                            }
+                        }
+                    }
+                }
+                let def_bpr = if nplanes > 0 {
+                    0
+                } else {
+                    (w.saturating_mul(u64::from(bpe)) + 63) & !63u64
+                };
                 let bpr = sf_num(d, b"IOSurfaceBytesPerRow", def_bpr);
-                let alloc = sf_num(d, b"IOSurfaceAllocSize", bpr.saturating_mul(h));
-                (w, h, bpe, ew, eh, fmt, bpr, alloc)
+                let def_alloc = if nplanes > 0 {
+                    planes_end
+                } else {
+                    bpr.saturating_mul(h)
+                };
+                let alloc = sf_num(d, b"IOSurfaceAllocSize", def_alloc).max(planes_end);
+                (w, h, bpe, ew, eh, fmt, bpr, alloc, nplanes, planes)
             };
             if alloc == 0 {
                 alloc = 4096;
@@ -4681,8 +4891,33 @@ fn uc_iosurface(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
             // SAFETY: `t` apunta a `SfTable` compartida; asignamos ID atómicamente y escribimos ranura por puntero crudo.
             let e = unsafe {
                 let id = (*t).next_id.fetch_add(1, Ordering::SeqCst);
-                let ent = SfEnt { id, used: 1, alloc, width: w, height: h, bpr, format: fmt, bpe, ew, eh };
-                ptr::addr_of_mut!((*t).e[(id as usize) % SF_MAX]).write(ent);
+                let slot_p = ptr::addr_of_mut!((*t).e[(id as usize) % SF_MAX]);
+                let prev = slot_p.read();
+                if prev.used != 0 && prev.port != 0 {
+                    kobj_free(prev.port);
+                    (*t).ports_freed.fetch_add(1, Ordering::Relaxed);
+                }
+                let vida = sf_crear();
+                let ent = SfEnt {
+                    id,
+                    used: 1,
+                    owner: pid_actual(),
+                    refs: vida.refs,
+                    port: vida.puerto,
+                    _pad: 0,
+                    alloc,
+                    width: w,
+                    height: h,
+                    bpr,
+                    format: fmt,
+                    bpe,
+                    ew,
+                    eh,
+                    nplanes,
+                    _pad2: 0,
+                    planes,
+                };
+                slot_p.write(ent);
                 ent
             };
             // SAFETY: lectura de `trace_all`.
@@ -4690,7 +4925,7 @@ fn uc_iosurface(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
                 // SAFETY: formato literal.
                 unsafe {
                     logf_(
-                        c"    iokit: <%d> IOSurface %u creada: %lux%lu bpe=%u bpr=%lu tamaño=%lu formato=0x%x\n".as_ptr(),
+                        c"    iokit: <%d> IOSurface %u creada: %lux%lu bpe=%u bpr=%lu tamaño=%lu formato=0x%x planos=%u\n".as_ptr(),
                         pid_actual(),
                         e.id,
                         e.width,
@@ -4699,7 +4934,9 @@ fn uc_iosurface(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
                         e.bpr,
                         e.alloc,
                         e.format,
+                        e.nplanes,
                     );
+                    sf_log_dict(d, c"".as_ptr());
                 }
             }
             match sf_fill(st, &e, c.outband, want) {
@@ -4710,16 +4947,34 @@ fn uc_iosurface(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
                 Err(err) => err,
             }
         }
-        4 => {
+        // 4: IOSurfaceLookup(id). 0x22: IOSurfaceLookupFromMachPort(puerto): el puerto es un objeto del núcleo
+        // compartido `KO_IOSURFACE` (ver 0x23) con el id de la superficie; la salida es la misma.
+        4 | 0x22 => {
             let t = st.sf_table();
             if t.is_null() || c.sin.is_empty() {
                 return K_IO_RETURN_BAD_ARGUMENT;
             }
-            let id = c.sin[0] as u32;
+            let id = if c.selector == 0x22 {
+                let (mut kind, mut dato) = (0, 0);
+                // SAFETY: `kobj_lookup` solo escribe en las dos variables locales.
+                if unsafe { kobj_lookup(c.sin[0] as u32, &mut kind, &mut dato) } == 0 || kind != KO_IOSURFACE {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                dato as u32
+            } else {
+                c.sin[0] as u32
+            };
             // SAFETY: lectura por valor de la ranura en `SfTable` compartida sin formar referencia.
-            let e = unsafe { ptr::addr_of!((*t).e[(id as usize) % SF_MAX]).read() };
+            let slot_p = unsafe { ptr::addr_of_mut!((*t).e[(id as usize) % SF_MAX]) };
+            let e = unsafe { slot_p.read() };
             if e.used == 0 || e.id != id {
                 return K_IO_RETURN_NOT_FOUND;
+            }
+            // Semántica XNU: `IOSurfaceLookup` (4) e `IOSurfaceLookupFromMachPort` (0x22) suman
+            // una referencia al cliente que abre la superficie (la soltará con trampa 5).
+            // SAFETY: `refs` es un `u32` alineado en `SfTable` compartida.
+            unsafe {
+                AtomicU32::from_ptr(ptr::addr_of_mut!((*slot_p).refs)).fetch_add(1, Ordering::AcqRel);
             }
             match sf_fill(st, &e, c.outband, want) {
                 Ok(n) => {
@@ -4736,13 +4991,81 @@ fn uc_iosurface(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
             0
         }
         0x13 | 0x1b | 0x39 | 0x2b | 0x29 => 0,
-        // IOSurfaceClientSetSurfaceNotify (asíncrona) / RemoveSurfaceNotify: registro del puerto al que el núcleo avisaría
-        // de cambios en las superficies. No hay avisos que mandar todavía: se acepta.
+        // IOSurfaceClientSetIndexedTimestamp(id, índice 0..4, valor): WindowServer la llama en cada fotograma presentado.
+        // Se escribe en la página compartida de la superficie, de donde la lee `IOSurfaceClientGetIndexedTimestamp` en
+        // cualquier proceso (ver `sf_fill`).
+        0x21 => {
+            let t = st.sf_table();
+            if t.is_null() || c.sin.len() < 3 || c.sin[1] > 4 {
+                return K_IO_RETURN_BAD_ARGUMENT;
+            }
+            let id = c.sin[0] as u32;
+            // SAFETY: lectura por valor de la ranura en `SfTable` compartida sin formar referencia.
+            let e = unsafe { ptr::addr_of!((*t).e[(id as usize) % SF_MAX]).read() };
+            if e.used == 0 || e.id != id {
+                return K_IO_RETURN_NOT_FOUND;
+            }
+            let m = st.sf_map(&e);
+            if m.is_null() {
+                return K_IO_RETURN_NO_MEMORY;
+            }
+            // SAFETY: el mapeo cubre `alloc + 4096` bytes y `SF_MARCAS_OFF + 40 <= 4096`.
+            unsafe {
+                m.add(e.alloc as usize + SF_MARCAS_OFF as usize + 8 * c.sin[1] as usize)
+                    .cast::<u64>()
+                    .write_unaligned(c.sin[2]);
+            }
+            0
+        }
+        // IOSurfaceClientCreateMachPortWithOptions(id, opciones) -> puerto: un objeto del núcleo compartido (se puede mandar
+        // en un mensaje a otro proceso, que lo resuelve con 0x22). Uno por superficie.
+        0x23 => {
+            let t = st.sf_table();
+            if t.is_null() || c.sin.is_empty() || want_s < 1 {
+                return K_IO_RETURN_BAD_ARGUMENT;
+            }
+            let id = c.sin[0] as u32;
+            // SAFETY: lectura por valor de la ranura en `SfTable` compartida sin formar referencia.
+            let slot_p = unsafe { ptr::addr_of_mut!((*t).e[(id as usize) % SF_MAX]) };
+            let e = unsafe { slot_p.read() };
+            if e.used == 0 || e.id != id {
+                return K_IO_RETURN_NOT_FOUND;
+            }
+            // SAFETY: crea o reutiliza el objeto del núcleo de esta superficie y entrega un
+            // derecho de envío rastreado en `Shold` para recibir `no-more-senders` al soltarse.
+            let puerto = unsafe { kobj_make(KO_IOSURFACE, id as i32) };
+            if puerto == 0 {
+                return K_IO_RETURN_NO_MEMORY;
+            }
+            crate::port_ffi::port_send_got(puerto);
+            // SAFETY: si el puerto es nuevo en la ranura, el puerto retiene 1 referencia sobre la
+            // superficie hasta que `no-more-senders` lo libere (`sf_port_no_senders`).
+            unsafe {
+                let port_a = AtomicU32::from_ptr(ptr::addr_of_mut!((*slot_p).port));
+                if port_a.compare_exchange(0, puerto, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    AtomicU32::from_ptr(ptr::addr_of_mut!((*slot_p).refs)).fetch_add(1, Ordering::AcqRel);
+                    let creadas = (*t).ports_created.fetch_add(1, Ordering::Relaxed) + 1;
+                    if creadas == 1 || creadas % 32 == 0 || io_trace_on() {
+                        let liberadas = (*t).ports_freed.load(Ordering::Relaxed);
+                        let activas = crate::port_ffi::kobj_count_by_kind(KO_IOSURFACE);
+                        logf_(
+                            c"    iokit: KO_IOSURFACE activas=%u creadas=%u liberadas=%u\n".as_ptr(),
+                            activas as u32,
+                            creadas,
+                            liberadas,
+                        );
+                    }
+                }
+            }
+            c.sout[0] = u64::from(puerto);
+            c.nsout = 1;
+            0
+        }
+        // IOSurfaceClientSetSurfaceNotify (asíncrona: puerto, 3 referencias y 24 bytes) / RemoveSurfaceNotify: registro del
+        // puerto al que el núcleo avisaría de cambios en las superficies. No hay avisos que mandar todavía: se acepta.
         0x11 | 0x12 => 0,
-        // 0x28: IOSurfaceSharedEventAddEventListener (el MTLSharedEventListener de Metal registra ahí su puerto de
-        // notificaciones; con Unsupported, `[[MTLSharedEventListener alloc] init]` devuelve nil). Los avisos de los
-        // eventos de Metal los da tahoe-metal en la cola del oyente, así que basta con aceptarlo. 0x2d:
-        // Init/SetDetachModeCode; 0x3d: _IOSurfaceClientQueryTransactionList (5 escalares, sin salida).
+        // 0x28: _IOSurfaceRemoteMethodInitialize / IOSurfaceSharedEventAddEventListener; 0x2d: Init/SetDetachModeCode;
+        // 0x3d: _IOSurfaceClientQueryTransactionList (5 escalares, sin salida). Se aceptan.
         0x28 | 0x2d | 0x3d => 0,
         0x14 => {
             if want_s >= 1 {
@@ -4825,7 +5148,7 @@ fn present_iosurface_to_fb(st: &mut IoState, sid: u32) -> bool {
         seq_p.write_unaligned(next_seq);
     }
     st.dp_presents = st.dp_presents.wrapping_add(1);
-    if st.dp_presents == 1 || io_trace_on() {
+    if st.dp_presents.is_power_of_two() || io_trace_on() {
         // SAFETY: formato literal.
         unsafe {
             logf_(
@@ -4927,8 +5250,34 @@ fn uc_tahoe_accel(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
     let want_s = c.nsout;
     c.nsout = 0;
     if c.ctype != 4 {
+        let primera = c.ctype != 0 || c.selector >= 64 || (st.seen_surf & (1u64 << c.selector)) == 0;
+        if c.ctype == 0 && c.selector < 64 {
+            st.seen_surf |= 1u64 << c.selector;
+        }
+        if !primera {
+            c.noutband = 0;
+            return 0;
+        }
+        // SAFETY: formato literal.
+        unsafe {
+            logf_(
+                c"    iokit: <%d> TahoeAccelerator cliente tipo %u, selector 0x%x sin implementar (%u escalares, in=%uB)\n".as_ptr(),
+                pid_actual(),
+                c.ctype,
+                c.selector,
+                c.sin.len() as u32,
+                c.inband.len() as u32,
+            );
+        }
+        if io_trace_on() {
+            registrar_llamadores();
+        }
         c.noutband = 0;
-        return K_IO_RETURN_UNSUPPORTED;
+        // Cliente tipo 0 = superficie acelerada antigua de IOKit (`IOAccelCreateSurface`). CoreDisplay la usa al montar
+        // la pantalla (`CGXConstructVirtualFramebuffer`, `CGXExtendedDisplayStart`): 7 crea la superficie y 0x11 es
+        // `IOAccelSetSurfaceFramebufferShapeWithBackingAndLength`, que la apoya en la memoria del framebuffer, ya mapeada
+        // por `tahoe-run`. Se aceptan sin efecto.
+        return if c.ctype == 0 { 0 } else { K_IO_RETURN_UNSUPPORTED };
     }
     let ci = c.connect_idx;
     match c.selector {
@@ -4973,12 +5322,48 @@ fn uc_tahoe_accel(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
             let mut arg = [0u8; 24];
             let n = c.read_struct_in(&mut arg).unwrap_or(0);
             let kind = if n >= 20 { u32::from_le_bytes(arg[16..20].try_into().unwrap()) } else { 1 };
+            // SAFETY: formato literal.
+            unsafe {
+                logf_(c"    iokit: <%d> IOAccelDisplayPipe aviso tipo %u (wake=0x%x, %u bytes)\n".as_ptr(), pid_actual(), kind, c.wake, n as u32)
+            };
             if kind == 1 {
                 st.o[ci].dp_tx_wake = c.wake;
                 st.o[ci].dp_tx_rref = c.rref;
             } else {
                 st.o[ci].dp_vbl_wake = c.wake;
                 st.o[ci].dp_vbl_rref = c.rref;
+                // Cada petición pide un solo VBL: se responde al siguiente refresco simulado de 60 Hz (como mucho
+                // 16,7 ms de espera, contados desde el VBL anterior de esta conexión).
+                let u = |o: usize| if n >= o + 8 { u64::from_le_bytes(arg[o..o + 8].try_into().unwrap()) } else { 0 };
+                let (fn_ptr, ctx) = (u(0), u(8));
+                const PERIODO_NS: u64 = 16_666_667;
+                let ahora = || {
+                    let ts = candado::reloj(CLOCK_MONOTONIC);
+                    (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64)
+                };
+                let mut ns = ahora();
+                let proximo = st.o[ci].dp_vbl_ultimo.wrapping_add(PERIODO_NS);
+                if st.o[ci].dp_vbl_ultimo != 0 && ns < proximo {
+                    let falta = proximo - ns;
+                    let t = candado::Timespec { tv_sec: (falta / 1_000_000_000) as _, tv_nsec: (falta % 1_000_000_000) as _ };
+                    // SAFETY: `t` es un timespec válido; el resto puede ser nulo.
+                    unsafe { nanosleep(&t, ptr::null_mut()) };
+                    ns = ahora();
+                }
+                st.o[ci].dp_vbl_ultimo = ns;
+                st.o[ci].dp_vbl_cuenta = st.o[ci].dp_vbl_cuenta.wrapping_add(1);
+                let cuenta = st.o[ci].dp_vbl_cuenta;
+                if cuenta.is_power_of_two() {
+                    // SAFETY: formato literal.
+                    unsafe {
+                        logf_(c"    iokit: <%d> IOAccelDisplayPipe VBL #%llu (wake=0x%x)\n".as_ptr(), pid_actual(), cuenta, c.wake);
+                    }
+                }
+                if c.wake != 0 {
+                    let msg = dp_vbl_msg(c.wake, &c.rref, fn_ptr, ctx, st.o[ci].dp_vbl_cuenta, ns);
+                    // SAFETY: `msg` tiene `DP_VBL_MSG_SIZE` bytes válidos.
+                    let _ = unsafe { port_send(c.wake, msg.as_ptr(), msg.len() as u32) };
+                }
             }
             c.noutband = 0;
             0
@@ -4996,7 +5381,23 @@ fn uc_tahoe_accel(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
             let mut tx_buf = [0u8; 0x118];
             let n = c.read_struct_in(&mut tx_buf).unwrap_or(0);
             if let Some(tx) = parse_dp_tx_end(&tx_buf[..n]) {
-                if let Some(sid) = tx.primary_surface_id() {
+                if io_trace_on() && (2..=3).contains(&tx.tx_id) {
+                    // Diagnóstico: primeros bytes de las primeras transacciones, para ver dónde viene la superficie.
+                    for fila in tx_buf[..n.min(0x118)].chunks(32) {
+                        let mut h = [0u8; 32 * 2 + 1];
+                        for (i, b) in fila.iter().enumerate() {
+                            const HEX: &[u8; 16] = b"0123456789abcdef";
+                            h[i * 2] = HEX[(b >> 4) as usize];
+                            h[i * 2 + 1] = HEX[(b & 15) as usize];
+                        }
+                        // SAFETY: `h` termina en NUL.
+                        unsafe { logf_(c"    iokit: tx %u: %s\n".as_ptr(), tx.tx_id, h.as_ptr()) };
+                    }
+                }
+                // Si la transacción no trae superficie, se vuelve a presentar la última de esta display pipe.
+                let sid = tx.primary_surface_id().or((st.o[ci].dp_ultima_sf != 0).then_some(st.o[ci].dp_ultima_sf));
+                if let Some(sid) = sid {
+                    st.o[ci].dp_ultima_sf = sid;
                     let _ = present_iosurface_to_fb(st, sid);
                 }
                 let wake = st.o[ci].dp_tx_wake;
@@ -5007,8 +5408,23 @@ fn uc_tahoe_accel(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
                         .wrapping_add(ts.tv_nsec as u64);
                     let msg = dp_async_complete_msg(wake, &st.o[ci].dp_tx_rref, tx.tx_id, tx.completion_block, ns);
                     // SAFETY: `msg` tiene 188 bytes válidos.
-                    let _ = unsafe { port_send(wake, msg.as_ptr(), msg.len() as u32) };
+                    let r = unsafe { port_send(wake, msg.as_ptr(), msg.len() as u32) };
+                    if tx.tx_id < 4 || tx.tx_id.is_power_of_two() {
+                        // SAFETY: formato literal.
+                        unsafe {
+                            logf_(
+                                c"    iokit: <%d> IOAccelDisplayPipe transacción %u terminada (wake=0x%x bloque=0x%llx envío=%d)\n".as_ptr(),
+                                pid_actual(), tx.tx_id, wake, tx.completion_block, r as c_int,
+                            );
+                        }
+                    }
+                } else {
+                    // SAFETY: formato literal.
+                    unsafe { logf_(c"    iokit: <%d> IOAccelDisplayPipe transacción %u sin puerto de aviso\n".as_ptr(), pid_actual(), tx.tx_id) };
                 }
+            } else {
+                // SAFETY: formato literal.
+                unsafe { logf_(c"    iokit: <%d> IOAccelDisplayPipe selector 8 con %u bytes no reconocidos\n".as_ptr(), pid_actual(), n as u32) };
             }
             c.noutband = 0;
             0
@@ -5067,6 +5483,84 @@ fn dispatch_uc(st: &mut IoState, cls: &[u8], c: &mut UcCall<'_>) -> Option<i32> 
     }
 }
 
+/// Decrementa una referencia de la superficie `id` en `SfTable`.
+///
+/// No libera el puerto `KO_IOSURFACE`: el puerto retiene su propia referencia y solo se libera
+/// cuando `port_ffi` notifica `no-more-senders` (`sf_port_no_senders`).
+fn sf_release_slot(t: *mut SfTable, id: u32) {
+    // SAFETY: `t` apunta a `SfTable` compartida válida.
+    unsafe {
+        let slot_p = ptr::addr_of_mut!((*t).e[(id as usize) % SF_MAX]);
+        let e = slot_p.read();
+        if e.used == 0 || e.id != id {
+            return;
+        }
+        let refs_a = AtomicU32::from_ptr(ptr::addr_of_mut!((*slot_p).refs));
+        let mut cur = refs_a.load(Ordering::Acquire);
+        loop {
+            let (nuevo, _) = sf_liberar_ref(cur);
+            match refs_a.compare_exchange_weak(cur, nuevo, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+}
+
+/// Callback `no-more-senders` desde `port_ffi` (sin `shm->lk`): el puerto `KO_IOSURFACE` ya fue
+/// retirado de `kobjs`; aquí lo desvinculamos de `SfTable`, contamos la liberación y soltamos la
+/// referencia que retenía el puerto sobre la superficie `id`.
+pub(crate) fn sf_port_no_senders(port: u32, id: u32) {
+    if port == 0 || id == 0 {
+        return;
+    }
+    let mut st = IO_LOCK.bloquear();
+    let t = st.sf_table();
+    if t.is_null() {
+        return;
+    }
+    // SAFETY: `t` apunta a `SfTable` compartida válida.
+    unsafe {
+        let slot_p = ptr::addr_of_mut!((*t).e[(id as usize) % SF_MAX]);
+        let e = slot_p.read();
+        if e.used != 0 && e.id == id {
+            let port_a = AtomicU32::from_ptr(ptr::addr_of_mut!((*slot_p).port));
+            if port_a.compare_exchange(port, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                (*t).ports_freed.fetch_add(1, Ordering::Relaxed);
+                sf_release_slot(t, id);
+            }
+        }
+    }
+}
+
+/// Reclama las superficies `IOSurface` cuyo dueño `dead_pid` murió sin soltar su referencia inicial
+/// (llamado desde el recolector sin `shm->lk`). Los puertos `KO_IOSURFACE` del proceso muerto ya
+/// fueron limpiados vía `Shold` → `ns_check_locked` → `sf_port_no_senders`.
+pub(crate) fn sf_reclaim_dead_pid(dead_pid: i32) {
+    if dead_pid <= 1 {
+        return;
+    }
+    let mut st = IO_LOCK.bloquear();
+    let t = st.sf_table();
+    if t.is_null() {
+        return;
+    }
+    // SAFETY: `t` apunta a `SfTable` compartida; `IO_LOCK` no entra en conflicto con `shm->lk`
+    // porque el recolector ya soltó `shm->lk` antes de llamarnos.
+    unsafe {
+        for i in 0..SF_MAX {
+            let slot_p = ptr::addr_of_mut!((*t).e[i]);
+            let e = slot_p.read();
+            if e.used != 0 && e.owner == dead_pid {
+                let owner_a = AtomicI32::from_ptr(ptr::addr_of_mut!((*slot_p).owner));
+                if owner_a.compare_exchange(dead_pid, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    sf_release_slot(t, e.id);
+                }
+            }
+        }
+    }
+}
+
 /// Trampa rápida `iokit_user_client_trap` (trampa Mach 100).
 pub(crate) fn io_user_client_trap(port: u32, idx: u32, p: &[u64; 6]) -> c_long {
     let mut st = IO_LOCK.bloquear();
@@ -5084,7 +5578,62 @@ pub(crate) fn io_user_client_trap(port: u32, idx: u32, p: &[u64; 6]) -> c_long {
         return K_IO_RETURN_UNSUPPORTED as c_long;
     }
     match idx {
-        0 | 1 | 2 | 4 | 5 => 0,
+        // Trampas 0 y 1: `IOSurfaceClientIncrementUseCount` / `DecrementUseCount(id, cat)`.
+        // `_IOSurfaceClientIsInUse` lee `u64` en `shared + 0x18` (cat 0 en `+0x18`, cat 1 en `+0x1c`).
+        // Sin esto `CVPixelBufferPool` cree que la superficie siempre está libre y la entrega a
+        // varios hilos a la vez (corrompiendo las teselas HEIC en `CMPhoto`).
+        0 | 1 => {
+            let t = st.sf_table();
+            let id = p[0] as u32;
+            let cat = p[1] as u32;
+            if !t.is_null() && id != 0 && cat < 2 {
+                // SAFETY: lectura por valor de la ranura compartida.
+                let e = unsafe { ptr::addr_of!((*t).e[(id as usize) % SF_MAX]).read() };
+                if e.used != 0 && e.id == id {
+                    let m = st.sf_map(&e);
+                    if !m.is_null() {
+                        let off = e.alloc as usize + 0x18 + (cat as usize) * 4;
+                        let inc = idx == 0;
+                        // SAFETY: `off` está alineado a 4 dentro de la página compartida de 4 KiB.
+                        unsafe {
+                            let cnt = &*m.add(off).cast::<AtomicU32>();
+                            let mut cur = cnt.load(Ordering::Acquire);
+                            loop {
+                                let nxt = sf_use_count_paso(cur, inc);
+                                match cnt.compare_exchange_weak(cur, nxt, Ordering::AcqRel, Ordering::Acquire) {
+                                    Ok(_) => break,
+                                    Err(v) => cur = v,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
+        // 2, 4: bloqueos/desbloqueos; 9: kIOSurfaceTrapRemoveBulkAttachments (sin adjuntos persistentes).
+        2 | 4 | 9 => 0,
+        // Trampa 5: llamada final de `_IOSurfaceClientRelease` (`IOConnectTrap1(connect, 5, id)`).
+        // Si quien suelta es el creador, limpia `owner` para que `sf_reclaim_dead_pid` no descuente
+        // dos veces la referencia inicial si el proceso muere después.
+        5 => {
+            let t = st.sf_table();
+            let id = p[0] as u32;
+            if !t.is_null() && id != 0 {
+                // SAFETY: `t` apunta a `SfTable` compartida válida.
+                unsafe {
+                    let slot_p = ptr::addr_of_mut!((*t).e[(id as usize) % SF_MAX]);
+                    let e = slot_p.read();
+                    if e.used != 0 && e.id == id {
+                        let me = pid_actual();
+                        let _ = AtomicI32::from_ptr(ptr::addr_of_mut!((*slot_p).owner))
+                            .compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed);
+                    }
+                }
+                sf_release_slot(t, id);
+            }
+            0
+        }
         3 => {
             let t = st.sf_table();
             let id = p[0] as u32;
@@ -6084,4 +6633,43 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                 0
             }
         }
+}
+
+#[cfg(test)]
+mod pruebas_iokit_ffi {
+    use super::*;
+
+    #[test]
+    fn bin_parse_resuelve_referencias_kosserializeobject() {
+        // Diccionario OSSerializeBinary con IOSurfaceWidth=240 e IOSurfaceHeight referenciando ese mismo número (índice 2).
+        let mut buf = [0u8; 128];
+        let mut p = 0usize;
+        let put_u32 = |buf: &mut [u8], p: &mut usize, v: u32| {
+            buf[*p..*p + 4].copy_from_slice(&v.to_le_bytes());
+            *p += 4;
+        };
+        let put_sym = |buf: &mut [u8], p: &mut usize, s: &[u8]| {
+            let n = s.len() + 1;
+            put_u32(buf, p, OSS_SYMBOL | (n as u32));
+            buf[*p..*p + s.len()].copy_from_slice(s);
+            buf[*p + s.len()] = 0;
+            *p += (n + 3) & !3;
+        };
+        put_u32(&mut buf, &mut p, 0x0000_00d3); // cabecera OSSerializeBinary
+        put_u32(&mut buf, &mut p, OSS_DICT | 2); // obj 0: dict con 2 pares
+        put_sym(&mut buf, &mut p, b"IOSurfaceWidth"); // obj 1
+        put_u32(&mut buf, &mut p, OSS_NUMBER | 64); // obj 2: 240
+        buf[p..p + 8].copy_from_slice(&240u64.to_le_bytes());
+        p += 8;
+        put_sym(&mut buf, &mut p, b"IOSurfaceHeight"); // obj 3
+        put_u32(&mut buf, &mut p, 0x0c00_0000 | 2); // kOSSerializeObject -> obj 2 (240)
+
+        let d = bin_parse(&buf[..p]);
+        assert!(!d.is_null());
+        // SAFETY: `d` recién construido por `bin_parse`.
+        unsafe {
+            assert_eq!(sf_num(d, b"IOSurfaceWidth", 0), 240);
+            assert_eq!(sf_num(d, b"IOSurfaceHeight", 0), 240);
+        }
+    }
 }

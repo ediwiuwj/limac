@@ -700,9 +700,190 @@ pub fn dp_async_complete_msg(
     m
 }
 
+/// Tamaño del aviso de VBL: cabecera Mach + `OSNotificationHeader64` + resultado + 6 argumentos.
+pub const DP_VBL_MSG_SIZE: usize = 24 + 8 + 64 + 4 + 6 * 8;
+
+/// Construye el aviso de VBL de la display pipe. `__ioAccelDisplayPipeVBLNotifyCallback` llama a
+/// `args[0](args[1], args[2] | args[3] << 32, args[4] | args[5] << 32)`: `fn` y `ctx` son los que el
+/// cliente mandó en la estructura de `IOAccelDisplayPipeRequestVBLNotifyCallback` (selector 3, tipo 0),
+/// seguidos del número de VBL y de la marca de tiempo en ns, partidos en mitades de 32 bits.
+pub fn dp_vbl_msg(wake: u32, rref: &[u64; 8], fn_ptr: u64, ctx: u64, cuenta: u64, ts_ns: u64) -> [u8; DP_VBL_MSG_SIZE] {
+    let mut m = [0u8; DP_VBL_MSG_SIZE];
+    m[0..4].copy_from_slice(&0x11u32.to_le_bytes());
+    m[4..8].copy_from_slice(&(DP_VBL_MSG_SIZE as u32).to_le_bytes());
+    m[8..12].copy_from_slice(&wake.to_le_bytes());
+    m[20..24].copy_from_slice(&53i32.to_le_bytes());
+    m[28..32].copy_from_slice(&0x96u32.to_le_bytes());
+    for (i, &val) in rref.iter().enumerate() {
+        m[32 + i * 8..40 + i * 8].copy_from_slice(&val.to_le_bytes());
+    }
+    let args = [fn_ptr, ctx, cuenta & 0xffff_ffff, cuenta >> 32, ts_ns & 0xffff_ffff, ts_ns >> 32];
+    for (i, &a) in args.iter().enumerate() {
+        m[100 + i * 8..108 + i * 8].copy_from_slice(&a.to_le_bytes());
+    }
+    m
+}
+
+/// Estado de ciclo de vida de una `IOSurface` (referencias activas + puerto Mach `KO_IOSURFACE`).
+///
+/// Sigue la semántica de XNU:
+/// - `sf_crear`: el creador empieza con 1 referencia y sin puerto.
+/// - `sf_crear_puerto` (`0x23`): el puerto retiene 1 referencia adicional a la superficie.
+/// - `sf_retener` (`4` / `0x22`): cada cliente que abre la superficie suma 1 referencia.
+/// - `sf_soltar_ref` (trampa 5 / muerte del dueño): suelta 1 referencia; no destruye el puerto.
+/// - `sf_puerto_sin_emisores` (no-more-senders): libera el puerto y suelta la referencia del puerto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SfVida {
+    pub refs: u32,
+    pub puerto: u32,
+}
+
+#[must_use]
+pub const fn sf_crear() -> SfVida {
+    SfVida { refs: 1, puerto: 0 }
+}
+
+/// Asocia un puerto `KO_IOSURFACE` a la superficie si aún no tenía uno; devuelve `(nuevo, creado)`.
+#[must_use]
+pub const fn sf_crear_puerto(v: SfVida, nuevo_puerto: u32) -> (SfVida, bool) {
+    if v.puerto == 0 && nuevo_puerto != 0 {
+        (
+            SfVida {
+                refs: v.refs.saturating_add(1),
+                puerto: nuevo_puerto,
+            },
+            true,
+        )
+    } else {
+        (v, false)
+    }
+}
+
+/// Suma una referencia al abrir la superficie (`IOSurfaceLookup` / `IOSurfaceLookupFromMachPort`).
+#[must_use]
+pub const fn sf_retener(v: SfVida) -> SfVida {
+    SfVida {
+        refs: v.refs.saturating_add(1),
+        puerto: v.puerto,
+    }
+}
+
+/// Suelta una referencia de cliente/creador; devuelve `(nuevo, destruir_superficie)`.
+#[must_use]
+pub const fn sf_soltar_ref(v: SfVida) -> (SfVida, bool) {
+    let refs = v.refs.saturating_sub(1);
+    let nuevo = SfVida { refs, puerto: v.puerto };
+    (nuevo, refs == 0 && v.puerto == 0)
+}
+
+/// Notificación `no-more-senders` sobre el puerto `KO_IOSURFACE`: desvincula el puerto y suelta su
+/// referencia sobre la superficie. Devuelve `(nuevo, puerto_liberado, destruir_superficie)`.
+#[must_use]
+pub const fn sf_puerto_sin_emisores(v: SfVida, puerto: u32) -> (SfVida, bool, bool) {
+    if puerto != 0 && v.puerto == puerto {
+        let refs = v.refs.saturating_sub(1);
+        (SfVida { refs, puerto: 0 }, true, refs == 0)
+    } else {
+        (v, false, false)
+    }
+}
+
+/// Actualiza el contador de uso compartido (`shared + 0x18` / `+0x1c`) para las trampas
+/// `IOSurface` 0 (`IncrementUseCount`) y 1 (`DecrementUseCount`), saturando en `[0, u32::MAX]`.
+#[must_use]
+pub const fn sf_use_count_paso(actual: u32, incrementar: bool) -> u32 {
+    if incrementar {
+        actual.saturating_add(1)
+    } else {
+        actual.saturating_sub(1)
+    }
+}
+
+/// Decrementa el contador de referencias de una `IOSurface`. Devuelve `(nuevo_conteo, destruir)`.
+#[must_use]
+pub const fn sf_liberar_ref(refs: u32) -> (u32, bool) {
+    if refs <= 1 {
+        (0, true)
+    } else {
+        (refs - 1, false)
+    }
+}
+
+/// Número máximo de planos guardados por superficie en `SfEnt` (YUV420/422/444 usa 2–3 planos).
+pub const SF_MAX_PLANES: usize = 4;
+
+/// Descriptores de un plano de `IOSurface` (p. ej. Y y CbCr en vídeo YUV de `VTDecoderXPCService`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SfPlane {
+    pub width: u64,
+    pub height: u64,
+    pub bpr: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub bpe: u16,
+    pub ew: u8,
+    pub eh: u8,
+    pub _pad: u32,
+}
+
+/// Normaliza un plano de `IOSurfacePlaneInfo` rellenando valores por omisión (`bpr`, `size`, `offset`)
+/// y devuelve `(plano, fin_del_plano)` para acumular el tamaño total de la superficie.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn sf_plano_normalizar(
+    width: u64,
+    height: u64,
+    bpe_in: u16,
+    ew_in: u8,
+    eh_in: u8,
+    bpr_in: Option<u64>,
+    size_in: Option<u64>,
+    offset_in: Option<u64>,
+    cursor: u64,
+) -> (SfPlane, u64) {
+    let bpe = if bpe_in == 0 { 1 } else { bpe_in };
+    let ew = if ew_in == 0 { 1 } else { ew_in };
+    let eh = if eh_in == 0 { 1 } else { eh_in };
+    let cols = width.div_ceil(u64::from(ew));
+    let rows = height.div_ceil(u64::from(eh));
+    let def_bpr = (cols.saturating_mul(u64::from(bpe)) + 63) & !63u64;
+    let bpr = bpr_in.filter(|&v| v > 0).unwrap_or(def_bpr);
+    let size = size_in.filter(|&v| v > 0).unwrap_or_else(|| bpr.saturating_mul(rows));
+    let offset = offset_in.unwrap_or_else(|| (cursor + 63) & !63u64);
+    let end = offset.saturating_add(size);
+    (
+        SfPlane { width, height, bpr, offset, size, bpe, ew, eh, _pad: 0 },
+        end,
+    )
+}
+
+/// Serializa un `SfPlane` en la ranura de `0x98` bytes de `SfResult.plane[i]`, siguiendo los
+/// desplazamientos leídos por `IOSurface.framework` de macOS 26.7.3 (`_IOSurfaceClientGet*OfPlane`).
+pub fn sf_escribir_plano(dst: &mut [u8; 0x98], p: &SfPlane) {
+    dst[0x00..0x08].copy_from_slice(&p.width.to_le_bytes());
+    dst[0x08..0x10].copy_from_slice(&p.height.to_le_bytes());
+    dst[0x18..0x20].copy_from_slice(&p.offset.to_le_bytes());
+    dst[0x20..0x28].copy_from_slice(&p.bpr.to_le_bytes());
+    dst[0x28..0x30].copy_from_slice(&p.size.to_le_bytes());
+    dst[0x30..0x32].copy_from_slice(&p.bpe.to_le_bytes());
+    dst[0x32] = p.ew;
+    dst[0x33] = p.eh;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aviso_vbl_lleva_fn_ctx_cuenta_y_tiempo() {
+        let rref = [1u64, 2, 3, 4, 5, 6, 7, 8];
+        let m = dp_vbl_msg(0x903, &rref, 0xaaaa, 0xbbbb, 0x1_0000_0002, 0x3_0000_0004);
+        let u64_en = |o: usize| u64::from_le_bytes(m[o..o + 8].try_into().unwrap());
+        assert_eq!(u32::from_le_bytes(m[4..8].try_into().unwrap()) as usize, DP_VBL_MSG_SIZE);
+        assert_eq!(u64_en(32 + 8), 2);
+        assert_eq!([u64_en(100), u64_en(108), u64_en(116), u64_en(124), u64_en(132), u64_en(140)], [0xaaaa, 0xbbbb, 2, 1, 4, 3]);
+    }
 
     #[test]
     fn guid_efi_edid_y_gpu_env() {
@@ -845,5 +1026,85 @@ mod tests {
         assert_eq!(u64::from_le_bytes(msg[100..108].try_into().unwrap()), 0x1234_5678);
         assert_eq!(u32::from_le_bytes(msg[108..112].try_into().unwrap()), 7);
         assert_eq!(u64::from_le_bytes(msg[164..172].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn sf_liberar_ref_cuenta_y_destruye() {
+        assert_eq!(sf_liberar_ref(3), (2, false));
+        assert_eq!(sf_liberar_ref(2), (1, false));
+        assert_eq!(sf_liberar_ref(1), (0, true));
+        assert_eq!(sf_liberar_ref(0), (0, true));
+        assert_eq!(sf_use_count_paso(0, true), 1);
+        assert_eq!(sf_use_count_paso(1, false), 0);
+        assert_eq!(sf_use_count_paso(0, false), 0);
+        assert_eq!(sf_use_count_paso(u32::MAX, true), u32::MAX);
+    }
+
+    #[test]
+    fn sf_vida_crear_puerto_soltar_creador_lookup_y_sin_emisores() {
+        // 1. Creador crea la superficie (refs=1, sin puerto).
+        let v = sf_crear();
+        assert_eq!(v, SfVida { refs: 1, puerto: 0 });
+        // 2. IOSurfaceCreateMachPort (0x23): el puerto retiene 1 referencia (refs=2).
+        let (v, creado) = sf_crear_puerto(v, 0x9003);
+        assert!(creado);
+        assert_eq!(v, SfVida { refs: 2, puerto: 0x9003 });
+        // Una segunda llamada a 0x23 sobre la misma superficie reutiliza el puerto sin doblar refs.
+        let (v, creado2) = sf_crear_puerto(v, 0x9003);
+        assert!(!creado2);
+        assert_eq!(v, SfVida { refs: 2, puerto: 0x9003 });
+        // 3. Creador suelta su referencia local (trampa 5): el puerto y la superficie siguen vivos.
+        let (v, destruir) = sf_soltar_ref(v);
+        assert!(!destruir);
+        assert_eq!(v, SfVida { refs: 1, puerto: 0x9003 });
+        // 4. WindowServer hace IOSurfaceLookupFromMachPort (0x22): el puerto sigue válido y suma ref.
+        let v = sf_retener(v);
+        assert_eq!(v, SfVida { refs: 2, puerto: 0x9003 });
+        // 5. WindowServer suelta el derecho de envío (no-more-senders): libera puerto, sigue la ref del cliente.
+        let (v, plib, destruir) = sf_puerto_sin_emisores(v, 0x9003);
+        assert!(plib);
+        assert!(!destruir);
+        assert_eq!(v, SfVida { refs: 1, puerto: 0 });
+        // 6. WindowServer suelta su IOSurfaceRef (trampa 5): ahora sí queda en 0 sin puerto -> destruir.
+        let (v, destruir) = sf_soltar_ref(v);
+        assert!(destruir);
+        assert_eq!(v, SfVida { refs: 0, puerto: 0 });
+    }
+
+    #[test]
+    fn sf_vida_muerte_dueno_y_sin_emisores_destruye_ambos() {
+        let (v, _) = sf_crear_puerto(sf_crear(), 0xa103);
+        // El recolector limpia el derecho de envío (no-more-senders) y la ref del dueño.
+        let (v, plib, destruir) = sf_puerto_sin_emisores(v, 0xa103);
+        assert!(plib);
+        assert!(!destruir);
+        let (v, destruir) = sf_soltar_ref(v);
+        assert!(destruir);
+        assert_eq!(v, SfVida { refs: 0, puerto: 0 });
+    }
+
+    #[test]
+    fn sf_planos_yuv420_calcula_tamano_y_serializa() {
+        let (p0, end0) = sf_plano_normalizar(3840, 2160, 2, 1, 1, None, None, None, 0);
+        assert_eq!(p0.bpr, 7680);
+        assert_eq!(p0.offset, 0);
+        assert_eq!(p0.size, 7680 * 2160);
+        let (p1, end1) = sf_plano_normalizar(1920, 1080, 4, 1, 1, None, None, None, end0);
+        assert_eq!(p1.bpr, 7680);
+        assert_eq!(p1.offset, end0);
+        assert_eq!(p1.size, 7680 * 1080);
+        assert_eq!(end1, 7680 * 3240);
+
+        let mut raw = [0u8; 0x98];
+        sf_escribir_plano(&mut raw, &p1);
+        assert_eq!(u64::from_le_bytes(raw[0x00..0x08].try_into().unwrap()), 1920);
+        assert_eq!(u64::from_le_bytes(raw[0x08..0x10].try_into().unwrap()), 1080);
+        assert_eq!(u64::from_le_bytes(raw[0x18..0x20].try_into().unwrap()), end0);
+        assert_eq!(u64::from_le_bytes(raw[0x20..0x28].try_into().unwrap()), 7680);
+        assert_eq!(u64::from_le_bytes(raw[0x28..0x30].try_into().unwrap()), 7680 * 1080);
+        assert_eq!(u16::from_le_bytes(raw[0x30..0x32].try_into().unwrap()), 4);
+        assert_eq!(raw[0x32], 1);
+        assert_eq!(raw[0x33], 1);
+        assert_eq!(raw[0x6c], 0);
     }
 }

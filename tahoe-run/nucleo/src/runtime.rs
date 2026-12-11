@@ -263,6 +263,58 @@ pub fn es_lib_cpu_sidt(path: &[u8]) -> bool {
     LIBS.iter().any(|suf| path.ends_with(suf))
 }
 
+/// Parchea un uso tras liberación de `SkyLight` en `CaptureSurfacePopulateWithArray` (macOS 26.7.3)
+/// que solo ocurre en el compositor por software (CPU, `MTLDevice == 0`):
+/// ```text
+///   mov [r15+0x30], rax        ; 49 89 47 30  <- guarda antes de validar
+///   test rax, rax              ; 48 85 c0
+///   je   fail_null             ; 0f 84 r1
+///   cmp  byte [rax+0x7a], 1    ; 80 78 7a 01
+///   jne  fail_release          ; 0f 85 r2     <- libera rax sin limpiar [r15+0x30]
+///   test byte [rip+disp], 1    ; f6 05 d 01
+///   jne  fail_release          ; 0f 85 r3
+/// ```
+/// En el siguiente fotograma, el compositor por software libera `[r15+0x30]` (ya liberado) y
+/// cae con `SIGSEGV dirección=0x18`. Mover `mov [r15+0x30], rax` al final de los 36 bytes
+/// (ajustando `r1`, `r2`, `disp`, `r3` en `+4`) deja `[r15+0x30]` en `NULL` si falla la validación
+/// sin alterar el camino Metal.
+pub fn patch_skylight_capture_uaf_match(win: &[u8]) -> Option<[u8; 36]> {
+    if win.len() < 36 {
+        return None;
+    }
+    if &win[0..7] != b"\x49\x89\x47\x30\x48\x85\xc0"
+        || &win[7..9] != b"\x0f\x84"
+        || &win[13..19] != b"\x80\x78\x7a\x01\x0f\x85"
+        || &win[23..25] != b"\xf6\x05"
+        || win[29] != 0x01
+        || &win[30..32] != b"\x0f\x85"
+    {
+        return None;
+    }
+    let r1 = i32::from_le_bytes(win[9..13].try_into().ok()?);
+    let r2 = i32::from_le_bytes(win[19..23].try_into().ok()?);
+    let disp = i32::from_le_bytes(win[25..29].try_into().ok()?);
+    let r3 = i32::from_le_bytes(win[32..36].try_into().ok()?);
+    // Los dos `jne` deben apuntar al mismo bloque `fail_release` (23 + r2 == 36 + r3).
+    if r2.checked_sub(13) != Some(r3) {
+        return None;
+    }
+    let mut out = [0u8; 36];
+    out[0..3].copy_from_slice(&win[4..7]); // test rax, rax
+    out[3..5].copy_from_slice(&win[7..9]); // je
+    out[5..9].copy_from_slice(&r1.checked_add(4)?.to_le_bytes());
+    out[9..13].copy_from_slice(&win[13..17]); // cmp byte [rax+0x7a], 1
+    out[13..15].copy_from_slice(&win[17..19]); // jne
+    out[15..19].copy_from_slice(&r2.checked_add(4)?.to_le_bytes());
+    out[19..21].copy_from_slice(&win[23..25]); // test byte [rip+disp], 1
+    out[21..25].copy_from_slice(&disp.checked_add(4)?.to_le_bytes());
+    out[25] = 0x01;
+    out[26..28].copy_from_slice(&win[30..32]); // jne
+    out[28..32].copy_from_slice(&r3.checked_add(4)?.to_le_bytes());
+    out[32..36].copy_from_slice(&win[0..4]); // mov [r15+0x30], rax
+    Some(out)
+}
+
 /// Elimina el prefijo `/.resolve/<dígitos>` de macOS 15+ si está presente y devuelve el
 /// desplazamiento en bytes donde empieza la ruta real.
 pub fn resolve_skip(path: &[u8]) -> usize {
@@ -736,6 +788,41 @@ mod tests {
             guest_strip_root(b"/mnt/root2/bin/ls", Some(b"/mnt/root")),
             b"/mnt/root2/bin/ls"
         );
+    }
+
+    #[test]
+    fn patch_skylight_capture_uaf_conserva_destinos() {
+        // Bytes exactos de SkyLight en macOS 26.7.3 (0x7ff80951a59f).
+        let orig: [u8; 36] = [
+            0x49, 0x89, 0x47, 0x30, // mov [r15+0x30], rax
+            0x48, 0x85, 0xc0, // test rax, rax
+            0x0f, 0x84, 0xff, 0x00, 0x00, 0x00, // je +0xff -> 0x6ab
+            0x80, 0x78, 0x7a, 0x01, // cmp byte [rax+0x7a], 1
+            0x0f, 0x85, 0xec, 0x00, 0x00, 0x00, // jne +0xec -> 0x6a2
+            0xf6, 0x05, 0xed, 0x86, 0x6e, 0x3a, 0x01, // test byte [rip+0x3a6e86ed], 1
+            0x0f, 0x85, 0xdf, 0x00, 0x00, 0x00, // jne +0xdf -> 0x6a2
+        ];
+        let patched = patch_skylight_capture_uaf_match(&orig).expect("debe coincidir");
+        // mov [r15+0x30], rax queda al final.
+        assert_eq!(&patched[32..36], &[0x49, 0x89, 0x47, 0x30]);
+        // Todos los destinos relativos (desde offset 0) deben quedar idénticos.
+        let je_orig = 13 + i32::from_le_bytes(orig[9..13].try_into().unwrap());
+        let je_new = 9 + i32::from_le_bytes(patched[5..9].try_into().unwrap());
+        assert_eq!(je_orig, je_new);
+        let jne1_orig = 23 + i32::from_le_bytes(orig[19..23].try_into().unwrap());
+        let jne1_new = 19 + i32::from_le_bytes(patched[15..19].try_into().unwrap());
+        assert_eq!(jne1_orig, jne1_new);
+        let rip_orig = 30 + i32::from_le_bytes(orig[25..29].try_into().unwrap());
+        let rip_new = 26 + i32::from_le_bytes(patched[21..25].try_into().unwrap());
+        assert_eq!(rip_orig, rip_new);
+        let jne2_orig = 36 + i32::from_le_bytes(orig[32..36].try_into().unwrap());
+        let jne2_new = 32 + i32::from_le_bytes(patched[28..32].try_into().unwrap());
+        assert_eq!(jne2_orig, jne2_new);
+        assert_eq!(jne1_new, jne2_new);
+        // Si los dos jne no apuntan al mismo destino, debe rechazarlo.
+        let mut bad = orig;
+        bad[32] = 0xe0;
+        assert!(patch_skylight_capture_uaf_match(&bad).is_none());
     }
 
     #[test]

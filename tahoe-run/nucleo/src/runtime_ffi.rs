@@ -48,6 +48,8 @@ pub const KO_FILEPORT: c_int = 4;
 pub const KO_THREAD: c_int = 5;
 pub const KO_AUDIT_SESSION: c_int = 6;
 pub const KO_PSET: c_int = 7;
+/// Puerto Mach de una IOSurface (`IOSurfaceCreateMachPort`); el dato es el id de la superficie.
+pub const KO_IOSURFACE: c_int = 8;
 
 /// Base de descriptores internos reservados al emulador (`tahoe.h`).
 pub const FD_INTERNAL_BASE: c_int = 10240;

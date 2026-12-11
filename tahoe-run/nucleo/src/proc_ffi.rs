@@ -2184,6 +2184,44 @@ extern "C" fn on_dump(_sig: c_int, _si: *mut c_void, v: *mut c_void) {
     unsafe { tahoe_selector_set(sel) };
 }
 
+/// Traduce un identificador de `/proc/self/task` (quizá del espacio de PID de fuera) al del espacio del proceso.
+fn tid_en_espacio(t: i64) -> Option<i64> {
+    let mut ruta = [0u8; 64];
+    let pre = b"/proc/self/task/";
+    ruta[..pre.len()].copy_from_slice(pre);
+    let mut o = pre.len();
+    let mut dig = [0u8; 20];
+    let mut n = 0;
+    let mut v = t;
+    loop {
+        dig[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in (0..n).rev() {
+        ruta[o] = dig[i];
+        o += 1;
+    }
+    ruta[o..o + 7].copy_from_slice(b"/status");
+    // SAFETY: `ruta` termina en NUL (el resto del búfer está a cero).
+    let fd = unsafe { open(ruta.as_ptr().cast(), O_RDONLY | O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut b = [0u8; 2048];
+    // SAFETY: `fd` válido y `b` escribible.
+    let r = unsafe { read(fd, b.as_mut_ptr(), b.len()) };
+    // SAFETY: cierra `fd`.
+    unsafe { close(fd) };
+    if r <= 0 {
+        return None;
+    }
+    crate::proc::nspid_ultimo(&b[..r as usize])
+}
+
 fn senalar_otros_hilos(sig: c_int) {
     let me = tid_actual();
     // SAFETY: cadena literal NUL-terminada.
@@ -2193,6 +2231,7 @@ fn senalar_otros_hilos(sig: c_int) {
     }
     let mut buf = [0u8; 4096];
     let pid = pid_actual() as c_long;
+    let (mut enviados, mut fallidos) = (0u32, 0u32);
     loop {
         // SAFETY: `dfd` válido y `buf` escribible.
         let n = unsafe { syscall(SYS_GETDENTS64, dfd as c_long, buf.as_mut_ptr(), buf.len()) };
@@ -2206,14 +2245,19 @@ fn senalar_otros_hilos(sig: c_int) {
                 break;
             }
             let nm = cstr_bytes(&buf[pos + 19..pos + reclen]);
-            if let Some(t) = parsear_i64_dec(nm) {
+            if let Some(t) = parsear_i64_dec(nm).and_then(|t| tid_en_espacio(t).or(Some(t))) {
                 if t > 0 && t != me {
                     // SAFETY: `SYS_tgkill` al hilo hermano.
-                    unsafe { syscall(SYS_TGKILL, pid, t as c_long, sig as c_long) };
+                    let r = unsafe { syscall(SYS_TGKILL, pid, t as c_long, sig as c_long) };
+                    if r == 0 { enviados += 1 } else { fallidos += 1 }
                 }
             }
             pos += reclen;
         }
+    }
+    // SAFETY: formato literal.
+    unsafe {
+        logf_(c"    volcado <%d>: señal a %u hilos (%u fallidas)\n".as_ptr(), pid as c_int, enviados, fallidos);
     }
     // SAFETY: cierra `dfd`.
     unsafe { close(dfd) };
@@ -2314,13 +2358,15 @@ extern "C" fn on_sigtrap(_sig: c_int, _si: *mut c_void, v: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn diag_breakpoints() {
-    if diag_target() == 0 && !names_match(c"/dev/shm/tahoe-brk-who".as_ptr()) {
-        return;
-    }
+    // Los manejadores de volcado se instalan en todos los procesos: sin ellos, SIGRTMIN+4/5 los mata (pasaba con los
+    // que se cargan con POSIX_SPAWN_SETEXEC, como loginwindow desde xpcproxy, que no se reconocían como objetivo).
     // SAFETY: registra manejadores de volcado.
     unsafe {
         tahoe_sigaction(SIGRTMIN_LINUX + 4, on_dump);
         tahoe_sigaction(SIGRTMIN_LINUX + 5, on_dump_all);
+    }
+    if diag_target() == 0 && !names_match(c"/dev/shm/tahoe-brk-who".as_ptr()) {
+        return;
     }
     let mut buf = [0u8; 2048];
     let n = leer_archivo_chico(c"/dev/shm/tahoe-break".as_ptr(), &mut buf);

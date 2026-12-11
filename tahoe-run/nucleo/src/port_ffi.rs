@@ -39,9 +39,9 @@ use super::port::{
     port_get_refs_calc, port_pack_attributes, port_type_bits, rmap_reservar, vfs_event_msg,
 };
 use super::runtime_ffi::{
-    Cerrojo, Ctx, KO_FILEPORT, KO_THREAD, __errno_location, access, ctx_arg, escribir_invitado,
-    escribir_u32, escribir_u64, fd_hi, getpid, leer_invitado, leer_u32, logf_, mach_trace, reg_bsd,
-    reg_mach, trace_all, trace_file_on,
+    Cerrojo, Ctx, KO_FILEPORT, KO_IOSURFACE, KO_THREAD, __errno_location, access, ctx_arg,
+    escribir_invitado, escribir_u32, escribir_u64, fd_hi, getpid, leer_invitado, leer_u32, logf_,
+    mach_trace, reg_bsd, reg_mach, trace_all, trace_file_on,
 };
 
 // Constantes Linux x86_64
@@ -120,6 +120,8 @@ struct Sonce {
 #[derive(Clone, Copy, Default)]
 struct Sproc {
     pid: i32,
+    sandboxed: u8,
+    _pad: [u8; 3],
     start: u64,
 }
 
@@ -336,6 +338,8 @@ impl Drop for BufMalloc {
 struct NotaCola {
     items: [Note; MAX_NOTES],
     len: usize,
+    sf_lib: [(u32, u32); 64],
+    sf_len: usize,
 }
 
 impl NotaCola {
@@ -343,6 +347,15 @@ impl NotaCola {
         Self {
             items: [Note::default(); MAX_NOTES],
             len: 0,
+            sf_lib: [(0, 0); 64],
+            sf_len: 0,
+        }
+    }
+
+    fn agregar_sf(&mut self, puerto: u32, sf_id: u32) {
+        if self.sf_len < self.sf_lib.len() {
+            self.sf_lib[self.sf_len] = (puerto, sf_id);
+            self.sf_len += 1;
         }
     }
 
@@ -402,6 +415,11 @@ impl NotaCola {
                 }
                 unlock(s);
             }
+        }
+        while self.sf_len > 0 {
+            self.sf_len -= 1;
+            let (puerto, sf_id) = self.sf_lib[self.sf_len];
+            crate::iokit_ffi::sf_port_no_senders(puerto, sf_id);
         }
     }
 }
@@ -1159,10 +1177,11 @@ fn ensure_init() -> *mut Shm {
     unsafe {
         let _ = candado::tomar(&*addr_of!((*s).lk));
         let idx = (me as usize) % MAXPROC;
-        addr_of_mut!((*s).procs)
-            .cast::<Sproc>()
-            .add(idx)
-            .write(Sproc { pid: me, start });
+        let sp_ptr = addr_of_mut!((*s).procs).cast::<Sproc>().add(idx);
+        let prev = sp_ptr.read();
+        // Conservar `sandboxed` tras `execve` (mismo PID y misma hora de inicio, p. ej. `xpcproxy` -> `.appex`).
+        let sandboxed = if prev.pid == me && prev.start == start { prev.sandboxed } else { 0 };
+        sp_ptr.write(Sproc { pid: me, sandboxed, _pad: [0; 3], start });
         candado::soltar(&*addr_of!((*s).lk));
     }
     INIT_DONE.store(true, Ordering::Release);
@@ -1624,7 +1643,24 @@ unsafe fn ns_check_locked(s: *mut Shm, port: u32, notas: &mut NotaCola) {
     let q_idx = unsafe { find_locked(s, port) };
     let q_snap = match q_idx {
         Some(idx) => unsafe { sport_read(s, idx) },
-        None => return,
+        None => {
+            // Si el puerto es un objeto del núcleo `KO_IOSURFACE` y ya no quedan emisores,
+            // liberamos la entrada `kobjs` bajo `shm->lk` y diferimos el aviso a `iokit_ffi`.
+            if !unsafe { sh_has_holders_locked(s, port) } {
+                for i in 0..MAXKOBJ {
+                    let kp = unsafe { addr_of_mut!((*s).kobjs).cast::<Skobj>().add(i) };
+                    let k = unsafe { kp.read() };
+                    if k.name == port {
+                        if c_int::from(k.kind) == KO_IOSURFACE {
+                            unsafe { addr_of_mut!((*kp).name).write(0) };
+                            notas.agregar_sf(port, k.pid as u32);
+                        }
+                        break;
+                    }
+                }
+            }
+            return;
+        }
     };
     if q_snap.used == 0 || q_snap.nsreq == 0 {
         return;
@@ -1679,7 +1715,32 @@ unsafe fn sr_transition_locked(
         None => mach_derechos::Entry::default(),
     };
     // SAFETY: `shm->lk` está tomado.
-    let p_snap = unsafe { find_locked(s, port).map_or_else(Sport::default, |i| sport_read(s, i)) };
+    let p_snap = unsafe {
+        match find_locked(s, port) {
+            Some(i) => sport_read(s, i),
+            None => {
+                let mut es_sf = false;
+                if port != 0 {
+                    for i in 0..MAXKOBJ {
+                        let k = addr_of!((*s).kobjs).cast::<Skobj>().add(i).read();
+                        if k.name == port {
+                            es_sf = c_int::from(k.kind) == KO_IOSURFACE;
+                            break;
+                        }
+                    }
+                }
+                if es_sf {
+                    Sport {
+                        name: port,
+                        used: 1,
+                        ..Sport::default()
+                    }
+                } else {
+                    Sport::default()
+                }
+            }
+        }
+    };
     let r = mach_derechos::reference(e, p_snap, port, holder, delta, base, kind, 0);
     if r.changed == 0 {
         return;
@@ -2759,6 +2820,9 @@ unsafe extern "C" fn reaper_thread(_arg: *mut c_void) -> *mut c_void {
         }
         unlock(s);
         notas.vaciar();
+        for &pid in &dead[..ndead] {
+            crate::iokit_ffi::sf_reclaim_dead_pid(pid);
+        }
     }
 }
 
@@ -3085,27 +3149,26 @@ pub unsafe extern "C" fn port_receive(
         };
         // SAFETY: `shm->lk` está tomado.
         let p_snap = unsafe { sport_read(s, p_idx) };
-        let src_idx_opt = if p_snap.is_set == 0 {
+        let (src_idx_opt, next_cursor) = if p_snap.is_set == 0 {
             if mach_cola::receive(p_snap, 0, 0, 0) == 0 {
-                Some(p_idx)
+                (Some(p_idx), 0)
             } else {
-                None
+                (None, 0)
             }
         } else {
-            // SAFETY: `shm->lk` está tomado.
+            // SAFETY: `shm->lk` está tomado. En un conjunto (`is_set != 0`), `tail`
+            // no se usa para cola propia; lo usamos como cursor rotatorio para que un
+            // puerto siempre activo no mate de hambre al resto de miembros.
             let hw = unsafe { (addr_of!((*s).hiwater).read() as usize).min(MAXPORTS) };
-            let mut found = None;
-            for i in 0..hw {
+            match mach_puerto::siguiente_en_conjunto(p_snap.tail, hw, |i| {
                 let cand = unsafe { sport_read(s, i) };
-                if cand.used != 0
+                cand.used != 0
                     && mach_cola::receive(cand, 0, 0, 0) == 0
                     && mach_puerto::in_set(cand, name)
-                {
-                    found = Some(i);
-                    break;
-                }
+            }) {
+                Some((i, nxt)) => (Some(i), nxt),
+                None => (None, p_snap.tail),
             }
-            found
         };
 
         if let Some(src_idx) = src_idx_opt {
@@ -3165,6 +3228,9 @@ pub unsafe extern "C" fn port_receive(
                 addr_of_mut!((*sp).head).write(deq.head);
                 addr_of_mut!((*sp).tail).write(deq.tail);
                 addr_of_mut!((*sp).count).write(deq.count);
+                if p_snap.is_set != 0 {
+                    addr_of_mut!((*sport_ptr(s, p_idx)).tail).write(next_cursor);
+                }
                 candado::avisar(sport_cv_atomic(s, src_idx));
                 if deq.possible != 0 {
                     for k in 0..MAXSP {
@@ -3773,11 +3839,21 @@ pub extern "C" fn port_dump_queues() {
                     o += hs.len();
                 }
                 sets[o] = 0;
+                // Primer mensaje en cola: emisor e id (`msgh_id`, desplazamiento 20 de la cabecera Mach).
+                let (mut spid, mut mid) = (0u32, 0u32);
+                if q.count != 0 && q.head != 0 {
+                    let m = mslot_ptr(s, (q.head - 1) as usize);
+                    spid = addr_of!((*m).spid).read();
+                    let d = addr_of!((*m).data).cast::<u8>();
+                    mid = u32::from_le_bytes([d.add(20).read(), d.add(21).read(), d.add(22).read(), d.add(23).read()]);
+                }
                 logf_(
-                    c"    PUERTOS <%d>: 0x%x con %u mensajes, en conjuntos:%s\n".as_ptr(),
+                    c"    PUERTOS <%d>: 0x%x con %u mensajes (primero de <%u>, id %u), en conjuntos:%s\n".as_ptr(),
                     me,
                     q.name,
                     q.count,
+                    spid,
+                    mid,
                     if o != 0 { sets.as_ptr().cast() } else { c" ninguno".as_ptr() },
                 );
             }
@@ -4398,6 +4474,61 @@ pub extern "C" fn kobj_free(name: u32) {
         }
     }
     unlock(s);
+}
+
+/// Cuenta cuántas entradas activas de tipo `kind` hay en la tabla compartida `kobjs`.
+pub(crate) fn kobj_count_by_kind(kind: c_int) -> usize {
+    let s = lock();
+    // SAFETY: `shm->lk` está tomado.
+    let n = unsafe {
+        let mut c = 0usize;
+        for i in 0..MAXKOBJ {
+            let k = addr_of!((*s).kobjs).cast::<Skobj>().add(i).read();
+            if k.name != 0 && c_int::from(k.kind) == kind {
+                c += 1;
+            }
+        }
+        c
+    };
+    unlock(s);
+    n
+}
+
+/// Marca el proceso `pid` como confinado en sandbox (`__mac_syscall("Sandbox", 0, ...)`).
+pub(crate) fn proc_set_sandboxed(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    let s = lock();
+    // SAFETY: `shm->lk` está tomado.
+    unsafe {
+        let idx = (pid as usize) % MAXPROC;
+        let sp_ptr = addr_of_mut!((*s).procs).cast::<Sproc>().add(idx);
+        let mut sp = sp_ptr.read();
+        if sp.pid != pid {
+            sp.pid = pid;
+            sp.start = proc_start(pid);
+        }
+        sp.sandboxed = 1;
+        sp_ptr.write(sp);
+    }
+    unlock(s);
+}
+
+/// Indica si el proceso `pid` aplicó un perfil de sandbox (`sandbox_check(pid, NULL, 0)`).
+pub(crate) fn proc_is_sandboxed(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let s = lock();
+    // SAFETY: `shm->lk` está tomado.
+    let r = unsafe {
+        let idx = (pid as usize) % MAXPROC;
+        let sp = addr_of!((*s).procs).cast::<Sproc>().add(idx).read();
+        sp.pid == pid && sp.sandboxed != 0
+    };
+    unlock(s);
+    r
 }
 
 #[no_mangle]
