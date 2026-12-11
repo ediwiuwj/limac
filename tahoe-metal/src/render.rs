@@ -429,7 +429,7 @@ extern "C-unwind" fn dev_sampler(_this: Id, _cmd: Sel, d: Id) -> Id {
 /// MTLDataType y bytes.
 type Constantes = Vec<(u32, String, u32, Vec<u8>)>;
 static CONSTANTES: Mutex<Option<HashMap<usize, Constantes>>> = Mutex::new(None);
-static ORIGINALES: OnceLock<[usize; 4]> = OnceLock::new();
+static ORIGINALES: OnceLock<[usize; 6]> = OnceLock::new();
 
 /// Bytes de un valor de MTLDataType.
 fn tam_tipo(t: u64) -> usize {
@@ -483,6 +483,32 @@ extern "C-unwind" fn fc_rango(this: Id, cmd: Sel, p: *const u8, t: u64, r: clase
     }
 }
 
+fn olvidar(obj: Id) {
+    if let Ok(mut g) = CONSTANTES.lock() {
+        if let Some(m) = g.as_mut() {
+            m.remove(&(obj as usize));
+        }
+    }
+}
+
+extern "C-unwind" fn fc_reset(this: Id, cmd: Sel) {
+    olvidar(this);
+    // SAFETY: implementación original de reset en MTLFunctionConstantValuesInternal.
+    unsafe {
+        let f: extern "C-unwind" fn(Id, Sel) = std::mem::transmute(ORIGINALES.get().unwrap()[4]);
+        f(this, cmd)
+    }
+}
+
+extern "C-unwind" fn fc_dealloc(this: Id, cmd: Sel) {
+    olvidar(this);
+    // SAFETY: implementación original de dealloc en MTLFunctionConstantValuesInternal.
+    unsafe {
+        let f: extern "C-unwind" fn(Id, Sel) = std::mem::transmute(ORIGINALES.get().unwrap()[5]);
+        f(this, cmd)
+    }
+}
+
 extern "C-unwind" fn fc_copiar(this: Id, cmd: Sel, zona: *mut c_void) -> Id {
     // SAFETY: copyWithZone: original de MTLFunctionConstantValuesInternal.
     let res: Id = unsafe {
@@ -494,6 +520,8 @@ extern "C-unwind" fn fc_copiar(this: Id, cmd: Sel, zona: *mut c_void) -> Id {
             if let Some(m) = g.as_mut() {
                 if let Some(v) = m.get(&(this as usize)).cloned() {
                     m.insert(res as usize, v);
+                } else {
+                    m.remove(&(res as usize));
                 }
             }
         }
@@ -509,7 +537,13 @@ fn interceptar_constantes() {
     }
     // SAFETY: métodos existentes de esa clase; las nuevas implementaciones llaman a las originales.
     unsafe {
+        let sup = objc::class_getSuperclass(cls);
         let m = |s: &str| objc::class_getInstanceMethod(cls, objc::sel(s));
+        let propio = |s: &str| {
+            let mm = m(s);
+            let sm = if sup.is_null() { std::ptr::null_mut() } else { objc::class_getInstanceMethod(sup, objc::sel(s)) };
+            if !mm.is_null() && mm != sm { mm } else { std::ptr::null_mut() }
+        };
         let (a, b, c, d) = (
             m("setConstantValue:type:atIndex:"),
             m("setConstantValue:type:withName:"),
@@ -520,16 +554,26 @@ fn interceptar_constantes() {
             registro("MTLFunctionConstantValuesInternal sin los métodos esperados");
             return;
         }
+        let r = propio("reset");
+        let dl = propio("dealloc");
         let _ = ORIGINALES.set([
             objc::method_getImplementation(a) as usize,
             objc::method_getImplementation(b) as usize,
             objc::method_getImplementation(c) as usize,
             objc::method_getImplementation(d) as usize,
+            if r.is_null() { 0 } else { objc::method_getImplementation(r) as usize },
+            if dl.is_null() { 0 } else { objc::method_getImplementation(dl) as usize },
         ]);
         objc::method_setImplementation(a, fc_indice as Imp);
         objc::method_setImplementation(b, fc_nombre as Imp);
         objc::method_setImplementation(c, fc_rango as Imp);
         objc::method_setImplementation(d, fc_copiar as Imp);
+        if !r.is_null() {
+            objc::method_setImplementation(r, fc_reset as Imp);
+        }
+        if !dl.is_null() {
+            objc::method_setImplementation(dl, fc_dealloc as Imp);
+        }
     }
 }
 
