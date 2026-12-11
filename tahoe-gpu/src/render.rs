@@ -213,6 +213,8 @@ pub struct ProfPase<'a> {
     pub guardar: [bool; 2],
     pub limpiar_prof: f32,
     pub limpiar_estarcido: u32,
+    /// textura (de una muestra), nivel, capa y modo (MTLMultisampleDepthResolveFilter) para resolve de profundidad MSAA
+    pub resolver: Option<(&'a Textura, u32, u32, u32)>,
 }
 
 pub struct ColorPase<'a> {
@@ -258,9 +260,110 @@ type ProfCompat = (vk::Format, [vk::AttachmentLoadOp; 2], [bool; 2]);
 /// para la compatibilidad con el pipeline. Con una muestra, cada color también es input attachment (el fragment puede
 /// leer el destino); con MSAA no (el traductor lee el destino como subpassInput de una muestra).
 #[allow(clippy::too_many_arguments)]
-fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::AttachmentLoadOp], guardar: &[bool], prof: Option<ProfCompat>, muestras: u32, resolver: &[Option<vk::Format>]) -> Res<vk::RenderPass> {
+fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::AttachmentLoadOp], guardar: &[bool], prof: Option<ProfCompat>, muestras: u32, resolver: &[Option<vk::Format>], prof_res: Option<(vk::Format, u32)>) -> Res<vk::RenderPass> {
     let st = |g: bool| if g { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE };
     let flag_muestras = vk::SampleCountFlags::from_raw(muestras.max(1));
+    if let Some((f_res, modo)) = prof_res {
+        // Resolve de profundidad MSAA: Vulkan 1.2 core (vkCreateRenderPass2 + SubpassDescriptionDepthStencilResolve)
+        let mut att: Vec<vk::AttachmentDescription2> = formatos
+            .iter()
+            .enumerate()
+            .map(|(i, &f)| {
+                vk::AttachmentDescription2::default()
+                    .format(f)
+                    .samples(flag_muestras)
+                    .load_op(cargas.get(i).copied().unwrap_or(vk::AttachmentLoadOp::LOAD))
+                    .store_op(if guardar.get(i).copied().unwrap_or(true) { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE })
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(vk::ImageLayout::GENERAL)
+                    .final_layout(vk::ImageLayout::GENERAL)
+            })
+            .collect();
+        let refs: Vec<vk::AttachmentReference2> = (0..formatos.len() as u32).map(|i| vk::AttachmentReference2::default().attachment(i).layout(vk::ImageLayout::GENERAL)).collect();
+        let mut ref_prof = vk::AttachmentReference2::default().attachment(vk::ATTACHMENT_UNUSED).layout(vk::ImageLayout::GENERAL);
+        if let Some((f, c, g)) = prof {
+            ref_prof.attachment = att.len() as u32;
+            att.push(
+                vk::AttachmentDescription2::default()
+                    .format(f)
+                    .samples(flag_muestras)
+                    .load_op(c[0])
+                    .store_op(st(g[0]))
+                    .stencil_load_op(c[1])
+                    .stencil_store_op(st(g[1]))
+                    .initial_layout(vk::ImageLayout::GENERAL)
+                    .final_layout(vk::ImageLayout::GENERAL),
+            );
+        }
+        let mut refs_res = Vec::new();
+        if resolver.iter().any(|r| r.is_some()) {
+            for r in resolver.iter().chain(std::iter::repeat(&None)).take(formatos.len()) {
+                match r {
+                    Some(f) => {
+                        refs_res.push(vk::AttachmentReference2::default().attachment(att.len() as u32).layout(vk::ImageLayout::GENERAL));
+                        att.push(
+                            vk::AttachmentDescription2::default()
+                                .format(*f)
+                                .samples(vk::SampleCountFlags::TYPE_1)
+                                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                                .store_op(vk::AttachmentStoreOp::STORE)
+                                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                                .initial_layout(vk::ImageLayout::GENERAL)
+                                .final_layout(vk::ImageLayout::GENERAL),
+                        );
+                    }
+                    None => refs_res.push(vk::AttachmentReference2::default().attachment(vk::ATTACHMENT_UNUSED).layout(vk::ImageLayout::GENERAL)),
+                }
+            }
+        }
+        let ref_prof_res = vk::AttachmentReference2::default().attachment(att.len() as u32).layout(vk::ImageLayout::GENERAL);
+        att.push(
+            vk::AttachmentDescription2::default()
+                .format(f_res)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::GENERAL)
+                .final_layout(vk::ImageLayout::GENERAL),
+        );
+        let modo_vk = match modo {
+            1 => vk::ResolveModeFlags::MIN,
+            2 => vk::ResolveModeFlags::MAX,
+            _ => vk::ResolveModeFlags::SAMPLE_ZERO,
+        };
+        let mut ds_res = vk::SubpassDescriptionDepthStencilResolve::default()
+            .depth_resolve_mode(modo_vk)
+            .stencil_resolve_mode(vk::ResolveModeFlags::NONE)
+            .depth_stencil_resolve_attachment(&ref_prof_res);
+        let mut sub0 = vk::SubpassDescription2::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&refs)
+            .push_next(&mut ds_res);
+        if muestras <= 1 {
+            sub0 = sub0.input_attachments(&refs);
+        }
+        if !refs_res.is_empty() {
+            sub0 = sub0.resolve_attachments(&refs_res);
+        }
+        if prof.is_some() {
+            sub0 = sub0.depth_stencil_attachment(&ref_prof);
+        }
+        let sub = [sub0];
+        let dep = [vk::SubpassDependency2::default()
+            .src_subpass(0)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ)
+            .dependency_flags(vk::DependencyFlags::BY_REGION)];
+        // SAFETY: estructuras válidas de este dispositivo (Vulkan 1.2+).
+        return unsafe { d.create_render_pass2(&vk::RenderPassCreateInfo2::default().attachments(&att).subpasses(&sub).dependencies(&dep), None) }.map_err(err("vkCreateRenderPass2"));
+    }
     let mut att: Vec<vk::AttachmentDescription> = formatos
         .iter()
         .enumerate()
@@ -365,7 +468,7 @@ impl Motor {
             let formatos: Vec<vk::Format> = desc.colores.iter().map(|c| c.0).collect();
             let prof_compat = (desc.formato_prof != vk::Format::UNDEFINED).then_some((desc.formato_prof, [vk::AttachmentLoadOp::LOAD; 2], [true; 2]));
             let muestras = self.ajustar_muestras(desc.muestras);
-            let pase = pase_compatible(d, &formatos, &[], &[], prof_compat, muestras, &[])?;
+            let pase = pase_compatible(d, &formatos, &[], &[], prof_compat, muestras, &[], None)?;
             let mut modulos = Vec::new();
             let mut stages = Vec::new();
             for k in 0..2 {
@@ -496,6 +599,7 @@ impl Motor {
                         guardar: if i + 1 < n { [true, true] } else { p.guardar },
                         limpiar_prof: p.limpiar_prof,
                         limpiar_estarcido: p.limpiar_estarcido,
+                        resolver: if i + 1 < n { None } else { p.resolver },
                     });
                     self.pase_render(&cs, pp.as_ref(), tramo)?;
                 }
@@ -524,7 +628,8 @@ impl Motor {
             let guardar: Vec<bool> = colores.iter().map(|c| c.guardar).collect();
             let muestras = t0.muestras.max(1);
             let resolver: Vec<Option<vk::Format>> = colores.iter().map(|c| c.resolver.map(|r| r.0.formato)).collect();
-            let pase = pase_compatible(d, &formatos, &cargas, &guardar, prof.map(|p| (p.textura.formato, p.cargas, p.guardar)), muestras, &resolver)?;
+            let prof_res = prof.and_then(|p| p.resolver.map(|(t, _, _, modo)| (t.formato, modo)));
+            let pase = pase_compatible(d, &formatos, &cargas, &guardar, prof.map(|p| (p.textura.formato, p.cargas, p.guardar)), muestras, &resolver, prof_res)?;
             // vistas de un nivel y una capa (las de los attachments no pueden abarcar más)
             let mut vistas: Vec<vk::ImageView> = Vec::new();
             for c in colores {
@@ -545,6 +650,14 @@ impl Motor {
             for c in colores {
                 if let Some((t, nivel, capa)) = c.resolver {
                     let sr = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(nivel).level_count(1).base_array_layer(capa).layer_count(1);
+                    let v = d.create_image_view(&vk::ImageViewCreateInfo::default().image(t.image).view_type(vk::ImageViewType::TYPE_2D).format(t.formato).subresource_range(sr), None).map_err(err("vkCreateImageView"))?;
+                    vistas.push(v);
+                }
+            }
+            // profundidad resuelta, al final
+            if let Some(p) = prof {
+                if let Some((t, nivel, capa, _)) = p.resolver {
+                    let sr = vk::ImageSubresourceRange::default().aspect_mask(crate::formatos::aspecto(t.formato)).base_mip_level(nivel).level_count(1).base_array_layer(capa).layer_count(1);
                     let v = d.create_image_view(&vk::ImageViewCreateInfo::default().image(t.image).view_type(vk::ImageViewType::TYPE_2D).format(t.formato).subresource_range(sr), None).map_err(err("vkCreateImageView"))?;
                     vistas.push(v);
                 }

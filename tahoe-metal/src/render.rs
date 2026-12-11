@@ -709,12 +709,22 @@ extern "C-unwind" fn cb_render(this: Id, _cmd: Sel, d: Id) -> Id {
             colores.push((tx.id, objc::m0::<u64>(a, "level") as u32, objc::m0::<u64>(a, "slice") as u32, objc::m0::<u64>(a, "loadAction") as u32, guardar, [cc.r as f32, cc.g as f32, cc.b as f32, cc.a as f32]));
         }
         // profundidad y estarcido (orden::PROF_PASE)
+        let mut prof_resolver: Option<(u32, u32, u32, u32)> = None;
         let da: Id = objc::m0(d, "depthAttachment");
         let dt: Id = if da.is_null() { std::ptr::null_mut() } else { objc::m0(da, "texture") };
         if let Some(tx) = estado::<Textura>(dt) {
             clases::retener_cb_obj(this, dt);
             let g = objc::m0::<u64>(da, "storeAction");
-            prof[..6].copy_from_slice(&[tx.id, objc::m0::<u64>(da, "level") as u32, objc::m0::<u64>(da, "slice") as u32, objc::m0::<u64>(da, "loadAction") as u32, (g != 0) as u32, (objc::m0::<f64>(da, "clearDepth") as f32).to_bits()]);
+            if matches!(g, 2 | 3) {
+                let rt: Id = objc::m0(da, "resolveTexture");
+                if let Some(rx) = estado::<Textura>(rt) {
+                    clases::retener_cb_obj(this, rt);
+                    let modo = if responde(da, "depthResolveFilter") { objc::m0::<u64>(da, "depthResolveFilter") as u32 } else { 0 };
+                    prof_resolver = Some((rx.id, objc::m0::<u64>(da, "resolveLevel") as u32, objc::m0::<u64>(da, "resolveSlice") as u32, modo));
+                }
+            }
+            let guardar_d = if prof_resolver.is_some() { g == 3 } else { g != 0 };
+            prof[..6].copy_from_slice(&[tx.id, objc::m0::<u64>(da, "level") as u32, objc::m0::<u64>(da, "slice") as u32, objc::m0::<u64>(da, "loadAction") as u32, guardar_d as u32, (objc::m0::<f64>(da, "clearDepth") as f32).to_bits()]);
         }
         let sa: Id = objc::m0(d, "stencilAttachment");
         let st: Id = if sa.is_null() { std::ptr::null_mut() } else { objc::m0(sa, "texture") };
@@ -723,7 +733,26 @@ extern "C-unwind" fn cb_render(this: Id, _cmd: Sel, d: Id) -> Id {
             let g = objc::m0::<u64>(sa, "storeAction");
             prof[6..].copy_from_slice(&[tx.id, objc::m0::<u64>(sa, "level") as u32, objc::m0::<u64>(sa, "slice") as u32, objc::m0::<u64>(sa, "loadAction") as u32, (g != 0) as u32, objc::m0::<u32>(sa, "clearStencil")]);
         }
+        let _ = &prof_resolver;
     }
+    // Nota: prof_resolver se relee fuera del bloque unsafe si hizo falta
+    let prof_resolver: Option<(u32, u32, u32, u32)> = unsafe {
+        let da: Id = objc::m0(d, "depthAttachment");
+        if da.is_null() {
+            None
+        } else {
+            let g = objc::m0::<u64>(da, "storeAction");
+            if matches!(g, 2 | 3) {
+                let rt: Id = objc::m0(da, "resolveTexture");
+                estado::<Textura>(rt).map(|rx| {
+                    let modo = if responde(da, "depthResolveFilter") { objc::m0::<u64>(da, "depthResolveFilter") as u32 } else { 0 };
+                    (rx.id, objc::m0::<u64>(da, "resolveLevel") as u32, objc::m0::<u64>(da, "resolveSlice") as u32, modo)
+                })
+            } else {
+                None
+            }
+        }
+    };
     let enc = crear(&clases_render().encoder, Encoder::nuevo(this));
     if let Some(o) = ordenes(enc) {
         o.u32(orden::PASE).u32(colores.len() as u32);
@@ -744,6 +773,9 @@ extern "C-unwind" fn cb_render(this: Id, _cmd: Sel, d: Id) -> Id {
             for (c, t, nivel, capa) in resolver {
                 o.u32(c).u32(t).u32(nivel).u32(capa);
             }
+        }
+        if let Some((t, nivel, capa, modo)) = prof_resolver {
+            o.u32(orden::RESOLVER_PROF).u32(t).u32(nivel).u32(capa).u32(modo);
         }
     }
     // SAFETY: objeto recién creado.

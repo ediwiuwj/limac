@@ -629,12 +629,15 @@ fn msaa(d: Id) -> i32 {
         }
         let vf: Id = objc::m1(lib, "newFunctionWithName:", objc::nsstring("std_vert0_lpf"));
         let ff: Id = objc::m1(lib, "newFunctionWithName:", objc::nsstring("attachment_clear_frag_lpf"));
-        let pipeline = |muestras: u64| -> Id {
+        let pipeline = |muestras: u64, prof_fmt: u64| -> Id {
             let pd: Id = nuevo("MTLRenderPipelineDescriptor");
             objc::m1::<Id, ()>(pd, "setVertexFunction:", vf);
             objc::m1::<Id, ()>(pd, "setFragmentFunction:", ff);
             let ca0: Id = objc::m1(objc::m0::<Id>(pd, "colorAttachments"), "objectAtIndexedSubscript:", 0u64);
             objc::m1::<u64, ()>(ca0, "setPixelFormat:", 80);
+            if prof_fmt != 0 {
+                objc::m1::<u64, ()>(pd, "setDepthAttachmentPixelFormat:", prof_fmt);
+            }
             objc::m1::<u64, ()>(pd, "setRasterSampleCount:", muestras);
             let vd: Id = objc::m0(objc::clase("MTLVertexDescriptor"), "vertexDescriptor");
             let attrs: Id = objc::m0(vd, "attributes");
@@ -654,13 +657,13 @@ fn msaa(d: Id) -> i32 {
             }
             p
         };
-        let (p4, p1) = (pipeline(4), pipeline(1));
-        if p4.is_null() || p1.is_null() {
+        let (p4, p1, p4d) = (pipeline(4, 0), pipeline(1, 0), pipeline(4, 252));
+        if p4.is_null() || p1.is_null() || p4d.is_null() {
             return 4;
         }
-        let td = |tipo: u64, muestras: u64, uso: u64, privada: bool| -> Id {
+        let td_fmt = |fmt: u64, tipo: u64, muestras: u64, uso: u64, privada: bool| -> Id {
             let g: unsafe extern "C" fn(Id, objc::Sel, u64, u64, u64, i8) -> Id = std::mem::transmute(objc::objc_msgSend as *const ());
-            let t = g(objc::clase("MTLTextureDescriptor"), objc::sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, N, N, 0);
+            let t = g(objc::clase("MTLTextureDescriptor"), objc::sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), fmt, N, N, 0);
             objc::m1::<u64, ()>(t, "setTextureType:", tipo);
             objc::m1::<u64, ()>(t, "setSampleCount:", muestras);
             objc::m1::<u64, ()>(t, "setUsage:", uso);
@@ -669,6 +672,7 @@ fn msaa(d: Id) -> i32 {
             }
             objc::m1(d, "newTextureWithDescriptor:", t)
         };
+        let td = |tipo: u64, muestras: u64, uso: u64, privada: bool| -> Id { td_fmt(80, tipo, muestras, uso, privada) };
         let ms: Id = td(4, 4, 4, true);
         let (res1, res2, simple): (Id, Id, Id) = (td(2, 1, 5, false), td(2, 1, 5, false), td(2, 1, 5, false));
         if ms.is_null() || res1.is_null() || res2.is_null() || simple.is_null() {
@@ -735,6 +739,44 @@ fn msaa(d: Id) -> i32 {
         pase(p4, ms, true, 2, res2, false);
         let b = leer(res2);
         ver(a == b && intermedios(&b) >= 16, "StoreAndMultisampleResolve guarda la multimuestra: cargarla y resolver da lo mismo");
+        // 4. resolve de profundidad MSAA (Depth32Float 4x -> 1x con Sample0)
+        let dms = td_fmt(252, 4, 4, 4, true);
+        let dres = td_fmt(252, 2, 1, 5, false);
+        let dsd: Id = nuevo("MTLDepthStencilDescriptor");
+        objc::m1::<u64, ()>(dsd, "setDepthCompareFunction:", 1); // Less
+        objc::m1::<i8, ()>(dsd, "setDepthWriteEnabled:", 1);
+        let dss: Id = objc::m1(d, "newDepthStencilStateWithDescriptor:", dsd);
+        let rp: Id = objc::m0(objc::clase("MTLRenderPassDescriptor"), "renderPassDescriptor");
+        let a0: Id = objc::m1(objc::m0::<Id>(rp, "colorAttachments"), "objectAtIndexedSubscript:", 0u64);
+        objc::m1::<Id, ()>(a0, "setTexture:", ms);
+        objc::m1::<u64, ()>(a0, "setLoadAction:", 2);
+        objc::m1::<u64, ()>(a0, "setStoreAction:", 2);
+        objc::m1::<Id, ()>(a0, "setResolveTexture:", res1);
+        objc::m1::<MTLClearColor, ()>(a0, "setClearColor:", MTLClearColor { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+        let da: Id = objc::m0(rp, "depthAttachment");
+        objc::m1::<Id, ()>(da, "setTexture:", dms);
+        objc::m1::<u64, ()>(da, "setLoadAction:", 2);
+        objc::m1::<f64, ()>(da, "setClearDepth:", 1.0);
+        objc::m1::<u64, ()>(da, "setStoreAction:", 2); // MultisampleResolve
+        objc::m1::<Id, ()>(da, "setResolveTexture:", dres);
+        objc::m1::<u64, ()>(da, "setDepthResolveFilter:", 0); // Sample0
+        let cb: Id = objc::m0(q, "commandBuffer");
+        let enc: Id = objc::m1(cb, "renderCommandEncoderWithDescriptor:", rp);
+        objc::m1::<Id, ()>(enc, "setRenderPipelineState:", p4d);
+        objc::m1::<Id, ()>(enc, "setDepthStencilState:", dss);
+        objc::m3::<*const f32, u64, u64, ()>(enc, "setVertexBytes:length:atIndex:", tri.as_ptr(), 96, 0);
+        objc::m3::<*const f32, u64, u64, ()>(enc, "setVertexBytes:length:atIndex:", ident.as_ptr(), 64, 2);
+        objc::m3::<u64, u64, u64, ()>(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3);
+        objc::m0::<()>(enc, "endEncoding");
+        objc::m0::<()>(cb, "commit");
+        objc::m0::<()>(cb, "waitUntilCompleted");
+        let dbytes = leer(dres);
+        let z_en = |x: u64, y: u64| -> f32 {
+            let o = ((y * N + x) * 4) as usize;
+            f32::from_le_bytes([dbytes[o], dbytes[o + 1], dbytes[o + 2], dbytes[o + 3]])
+        };
+        let (zin, zout) = (z_en(8, 56), z_en(56, 8));
+        ver((zin - 0.5).abs() < 0.05 && (zout - 1.0).abs() < 0.05, &format!("resolve de profundidad MSAA: dentro {zin:.2} (~0.5), fuera {zout:.2} (~1.0)"));
     }
     println!("msaa: {fallos} fallos");
     if fallos == 0 { 0 } else { 6 }

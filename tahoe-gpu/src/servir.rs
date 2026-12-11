@@ -614,6 +614,8 @@ impl Cliente {
         let mut prof_pase: Option<[u32; 12]> = None;
         // orden::RESOLVER del pase en curso: (color, textura, nivel, capa)
         let mut resolver: Vec<(u32, u32, u32, u32)> = Vec::new();
+        // orden::RESOLVER_PROF del pase en curso: (textura, nivel, capa, modo)
+        let mut prof_resolver: Option<(u32, u32, u32, u32)> = None;
         let mut dibujos: Vec<DibujoDesc> = Vec::new();
         let mut est = EstadoRender::default();
         let r = (|| -> Res<()> {
@@ -764,6 +766,7 @@ impl Cliente {
                         pase = Some(c);
                         prof_pase = None;
                         resolver.clear();
+                        prof_resolver = None;
                         dibujos.clear();
                         enl = Default::default();
                         est = EstadoRender::default();
@@ -780,6 +783,9 @@ impl Cliente {
                         for _ in 0..l.u32().map_err(e)? {
                             resolver.push((l.u32().map_err(e)?, l.u32().map_err(e)?, l.u32().map_err(e)?, l.u32().map_err(e)?));
                         }
+                    }
+                    orden::RESOLVER_PROF => {
+                        prof_resolver = Some((l.u32().map_err(e)?, l.u32().map_err(e)?, l.u32().map_err(e)?, l.u32().map_err(e)?));
                     }
                     orden::PROF_ESTADO => {
                         let mut v = [0u32; 16];
@@ -835,7 +841,7 @@ impl Cliente {
                     }
                     orden::FIN_PASE => {
                         let colores = pase.take().ok_or("fin de pase sin pase")?;
-                        self.pase(&m, &colores, prof_pase.take(), &std::mem::take(&mut resolver), &dibujos, &temporales)?;
+                        self.pase(&m, &colores, prof_pase.take(), &std::mem::take(&mut resolver), prof_resolver.take(), &dibujos, &temporales)?;
                         dibujos.clear();
                         enl = Default::default();
                     }
@@ -987,7 +993,7 @@ impl Cliente {
 
     /// Un pase de render: pipelines por topología, IOSurfaces al día, dibujos y vuelta de los attachments a sus IOSurfaces.
     #[allow(clippy::too_many_arguments)]
-    fn pase(&mut self, m: &Motor, colores: &[(u32, u32, u32, Carga, bool)], prof: Option<[u32; 12]>, resolver: &[(u32, u32, u32, u32)], dibujos: &[DibujoDesc], temporales: &[Buffer]) -> Res<()> {
+    fn pase(&mut self, m: &Motor, colores: &[(u32, u32, u32, Carga, bool)], prof: Option<[u32; 12]>, resolver: &[(u32, u32, u32, u32)], prof_resolver: Option<(u32, u32, u32, u32)>, dibujos: &[DibujoDesc], temporales: &[Buffer]) -> Res<()> {
         // pipelines (fase mutable); la variante con desplazamientos si algún buffer está sin alinear
         let alin = m.alineacion_buffer();
         let mut desplazar = Vec::with_capacity(dibujos.len());
@@ -1078,7 +1084,11 @@ impl Cliente {
                 // sin la textura de una de las dos partes, esa parte da igual
                 let cargas = [if v[0] != 0 { carga_vk(v[3]) } else { vk::AttachmentLoadOp::DONT_CARE }, if v[6] != 0 || v[0] == v[6] { carga_vk(if v[6] != 0 { v[9] } else { v[3] }) } else { vk::AttachmentLoadOp::DONT_CARE }];
                 let guardar = [v[0] != 0 && v[4] != 0, (v[6] != 0 && v[10] != 0) || (v[6] == 0 && v[4] != 0)];
-                Some((t, ProfPase { textura: &tx.t, nivel, capa, cargas, guardar, limpiar_prof: f32::from_bits(v[5]), limpiar_estarcido: v[11] }))
+                let prof_res = match prof_resolver {
+                    Some((rt, rn, rc, modo)) => Some((&self.texturas.get(&rt).ok_or_else(|| format!("textura de resolve de profundidad {rt} desconocida"))?.t, rn, rc, modo)),
+                    None => None,
+                };
+                Some((t, ProfPase { textura: &tx.t, nivel, capa, cargas, guardar, limpiar_prof: f32::from_bits(v[5]), limpiar_estarcido: v[11], resolver: prof_res }))
             }
             _ => None,
         };
@@ -1153,6 +1163,11 @@ impl Cliente {
         // colores resueltos → sus IOSurfaces (el drawable suele ser el resuelto)
         for (_, t, _, _) in resolver {
             if let Some(tx) = self.texturas.get(t) {
+                Self::sincronizar(m, tx, false)?;
+            }
+        }
+        if let Some((t, _, _, _)) = prof_resolver {
+            if let Some(tx) = self.texturas.get(&t) {
                 Self::sincronizar(m, tx, false)?;
             }
         }

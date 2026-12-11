@@ -148,6 +148,8 @@ pub mod orden {
     pub const MIPMAPS: u32 = 31;
     /// Copia de textura a buffer (blit): tex_id(u32), capa(u32), nivel(u32), x,y,z(u32), w,h,d(u32), buf_id(u32), off(u64), bpr(u32).
     pub const COPIA_TEX_BUF: u32 = 32;
+    /// Resolve de profundidad MSAA: {u32 textura, u32 nivel, u32 capa, u32 modo (MTLMultisampleDepthResolveFilter: 0 Sample0, 1 Min, 2 Max)}.
+    pub const RESOLVER_PROF: u32 = 33;
 }
 
 /// Lo que el servidor cuenta de la GPU (MTLDevice: name, registryID, maxBufferLength...).
