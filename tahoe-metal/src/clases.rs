@@ -7,9 +7,11 @@
 //! entero en commit.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
 
 use crate::canal::{self, protocolo};
 use crate::objc::{self, Class, Id, Imp, Sel};
@@ -323,7 +325,7 @@ extern "C-unwind" fn cola_set_bg_prio_off(this: Id, _cmd: Sel, p: u64, _off: u16
 }
 
 extern "C-unwind" fn cola_command_buffer(this: Id, _cmd: Sel) -> Id {
-    let cb = crear(&clases().cb, CommandBuffer { cola: retener(this), ordenes: Escritor::default(), retenidos: Vec::new(), escritos: Vec::new(), al_acabar: Vec::new(), al_programar: Vec::new(), estado: 0, error: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), diccionario: std::ptr::null_mut(), senales: Vec::new(), esperas: Vec::new(), conjuntos: Vec::new() });
+    let cb = crear(&clases().cb, CommandBuffer { cola: retener(this), ordenes: Escritor::default(), retenidos: Vec::new(), escritos: Vec::new(), al_acabar: Vec::new(), al_programar: Vec::new(), handlers_listos: None, estado: 0, error: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), diccionario: std::ptr::null_mut(), senales: Vec::new(), esperas: Vec::new(), conjuntos: Vec::new() });
     // command buffer autoliberado, como en Metal
     // SAFETY: objeto recién creado.
     unsafe { objc::m0(cb, "autorelease") }
@@ -583,6 +585,9 @@ pub unsafe fn bytes_de_dispatch_data(d: Id) -> Vec<u8> {
 pub struct Funcion {
     pub(crate) biblioteca: Id,
     pub(crate) nombre: String,
+    /// nombre con el que la llaman otros shaders si es una función enlazada (specializedName del
+    /// MTLFunctionDescriptor; vacío: el propio nombre)
+    pub(crate) alias: String,
     /// function constants dadas (newFunctionWithName:constantValues:error:): ya serializadas para el servidor
     pub(crate) constantes: Vec<u8>,
     etiqueta: Id,
@@ -603,7 +608,7 @@ extern "C-unwind" fn biblioteca_funcion(this: Id, _cmd: Sel, nombre: Id) -> Id {
         registro(&format!("newFunctionWithName:{n}: no está en la biblioteca"));
         return std::ptr::null_mut();
     }
-    crear(&clases().funcion, Funcion { biblioteca: retener(this), nombre: n, constantes: Vec::new(), etiqueta: std::ptr::null_mut() })
+    crear(&clases().funcion, Funcion { biblioteca: retener(this), nombre: n, alias: String::new(), constantes: Vec::new(), etiqueta: std::ptr::null_mut() })
 }
 
 extern "C-unwind" fn biblioteca_nombres(this: Id, _cmd: Sel) -> Id {
@@ -645,10 +650,11 @@ pub fn nuevo_pipeline(funcion: Id, error: *mut Id) -> Id {
     nuevo_pipeline_enlazado(funcion, &[], error)
 }
 
-/// Biblioteca y nombre de una función de este dispositivo.
+/// Biblioteca y nombre visible de una función de este dispositivo.
 pub(crate) fn nombre_funcion(f: Id) -> Option<(u32, String)> {
     let fs = estado::<Funcion>(f)?;
-    Some((estado::<Biblioteca>(fs.biblioteca).map(|b| b.id).unwrap_or(0), fs.nombre.clone()))
+    let nom = if fs.alias.is_empty() { fs.nombre.clone() } else { fs.alias.clone() };
+    Some((estado::<Biblioteca>(fs.biblioteca).map(|b| b.id).unwrap_or(0), nom))
 }
 
 /// Pipeline de cómputo con sus linkedFunctions (en el orden de las tablas de funciones visibles).
@@ -662,22 +668,28 @@ pub fn nuevo_pipeline_enlazado(funcion: Id, enlazadas: &[Id], error: *mut Id) ->
     let id = nuevo_id();
     let mut e = Escritor::default();
     e.u32(id).u32(b.id).texto(&f.nombre);
+    if f.constantes.is_empty() {
+        e.u32(0);
+    } else {
+        e.0.extend_from_slice(&f.constantes);
+    }
     let mut visibles = Vec::new();
     e.u32(enlazadas.len() as u32);
     for &g in enlazadas {
         match estado::<Funcion>(g) {
             Some(gs) => {
                 let bib = estado::<Biblioteca>(gs.biblioteca).map(|b| b.id).unwrap_or(0);
-                e.u32(bib).texto(&gs.nombre);
+                let visible = if gs.alias.is_empty() { &gs.nombre } else { &gs.alias };
+                e.u32(bib).texto(&gs.nombre).texto(visible);
                 if gs.constantes.is_empty() {
                     e.u32(0);
                 } else {
                     e.0.extend_from_slice(&gs.constantes);
                 }
-                visibles.push((bib, gs.nombre.clone()));
+                visibles.push((bib, visible.clone()));
             }
             None => {
-                e.u32(0).texto("").u32(0);
+                e.u32(0).texto("").texto("").u32(0);
                 visibles.push((0, String::new()));
             }
         }
@@ -708,6 +720,58 @@ pub(crate) extern "C-unwind" fn cero(_this: Id, _cmd: Sel) -> u64 {
 
 // ------------------------------------------------------------------ command buffer
 
+struct TrabajoAcabar {
+    cb: usize,
+    bloques: Vec<usize>,
+    listo: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct ColaAcabar {
+    pendientes: Mutex<VecDeque<TrabajoAcabar>>,
+    cv: Condvar,
+    hilo_id: Mutex<Option<ThreadId>>,
+}
+
+fn cola_acabar() -> &'static Arc<ColaAcabar> {
+    static COLA: OnceLock<Arc<ColaAcabar>> = OnceLock::new();
+    COLA.get_or_init(|| {
+        let cola = Arc::new(ColaAcabar {
+            pendientes: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            hilo_id: Mutex::new(None),
+        });
+        let c = Arc::clone(&cola);
+        let _ = std::thread::Builder::new().name("tahoe-metal-completed".into()).spawn(move || {
+            *c.hilo_id.lock().unwrap() = Some(std::thread::current().id());
+            loop {
+                let trabajo = {
+                    let mut q = c.pendientes.lock().unwrap();
+                    while q.is_empty() {
+                        q = c.cv.wait(q).unwrap();
+                    }
+                    q.pop_front().unwrap()
+                };
+                // SAFETY: bloques copiados con _Block_copy y cb retenido en cb_commit.
+                unsafe {
+                    let pool = objc::objc_autoreleasePoolPush();
+                    for b in trabajo.bloques {
+                        llamar_bloque(b as *mut c_void, trabajo.cb as Id);
+                        _Block_release(b as *mut c_void);
+                    }
+                    objc::objc_autoreleasePoolPop(pool);
+                }
+                {
+                    let mut hecho = trabajo.listo.0.lock().unwrap();
+                    *hecho = true;
+                    trabajo.listo.1.notify_all();
+                }
+                soltar(trabajo.cb as Id);
+            }
+        });
+        cola
+    })
+}
+
 pub struct CommandBuffer {
     cola: Id,
     ordenes: Escritor,
@@ -715,6 +779,8 @@ pub struct CommandBuffer {
     escritos: Vec<Id>,
     al_acabar: Vec<*mut c_void>,
     al_programar: Vec<*mut c_void>,
+    /// Señal de que los completed handlers despachados en la cola serie ya terminaron.
+    handlers_listos: Option<Arc<(Mutex<bool>, Condvar)>>,
     /// MTLCommandBufferStatus: 0 sin encolar, 1 encolado, 2 enviado, 3 programado, 4 terminado, 5 error
     estado: u64,
     error: Id,
@@ -832,12 +898,28 @@ extern "C-unwind" fn cb_commit(this: Id, _cmd: Sel) {
         }
     }
     let acabar: Vec<*mut c_void> = std::mem::take(&mut c.al_acabar);
-    for b in acabar {
-        // SAFETY: bloques de addCompletedHandler:.
-        unsafe {
-            llamar_bloque(b, this);
-            _Block_release(b);
+    if !acabar.is_empty() {
+        let listo = Arc::new((Mutex::new(false), Condvar::new()));
+        c.handlers_listos = Some(Arc::clone(&listo));
+        let cb_ret = retener(this) as usize;
+        let bloques: Vec<usize> = acabar.into_iter().map(|b| b as usize).collect();
+        let cola = cola_acabar();
+        {
+            let mut q = cola.pendientes.lock().unwrap();
+            q.push_back(TrabajoAcabar { cb: cb_ret, bloques, listo });
         }
+        cola.cv.notify_one();
+    }
+}
+
+extern "C-unwind" fn cb_esperar_acabar(this: Id, _cmd: Sel) {
+    let Some(listo) = estado::<CommandBuffer>(this).and_then(|c| c.handlers_listos.clone()) else { return };
+    if *cola_acabar().hilo_id.lock().unwrap() == Some(std::thread::current().id()) {
+        return;
+    }
+    let mut hecho = listo.0.lock().unwrap();
+    while !*hecho {
+        hecho = listo.1.wait(hecho).unwrap();
     }
 }
 
@@ -1073,7 +1155,7 @@ pub fn registrar() {
         ("setProtectionOptions:", nada_u as Imp, "v@:Q"),
         ("protectionOptions", cero as Imp, "Q@:"),
         ("enqueue", cb_enqueue as Imp, "v@:"),
-        ("waitUntilCompleted", nada as Imp, "v@:"),
+        ("waitUntilCompleted", cb_esperar_acabar as Imp, "v@:"),
         ("waitUntilScheduled", nada as Imp, "v@:"),
         ("addCompletedHandler:", cb_handler_acabar as Imp, "v@:@?"),
         ("userDictionary", cb_diccionario as Imp, "@@:"),

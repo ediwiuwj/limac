@@ -108,6 +108,8 @@ impl Gpu {
             // arreglos de recursos de argument buffers con índice dinámico
             shader_storage_image_array_dynamic_indexing: tiene.shader_storage_image_array_dynamic_indexing,
             shader_storage_buffer_array_dynamic_indexing: tiene.shader_storage_buffer_array_dynamic_indexing,
+            depth_bias_clamp: tiene.depth_bias_clamp,
+            sample_rate_shading: tiene.sample_rate_shading,
             ..Default::default()
         };
         let mut demote = vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures::default().shader_demote_to_helper_invocation(want_demote);

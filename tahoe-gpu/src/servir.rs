@@ -300,13 +300,14 @@ impl Cliente {
             }
             tipo::PIPELINE_COMPUTO => {
                 let (id, bib, func) = (l.u32()?, l.u32()?, l.texto()?);
+                let (cc, nc) = if l.quedan() >= 4 { leer_constantes(&mut l)? } else { Default::default() };
                 // funciones enlazadas (linkedFunctions); los clientes viejos no las mandan
-                let mut todas: Vec<(u32, String)> = Vec::new();
+                let mut todas: Vec<(u32, String, String)> = Vec::new();
                 if let Ok(n) = l.u32() {
                     for _ in 0..n {
-                        let (b, nombre) = (l.u32()?, l.texto()?);
+                        let (b, nombre, visible) = (l.u32()?, l.texto()?, l.texto()?);
                         let _ = leer_constantes(&mut l)?;
-                        todas.push((b, nombre));
+                        todas.push((b, nombre, visible));
                     }
                 }
                 let modulo = |bib: u32, func: &str| -> std::io::Result<air::ir::Module> {
@@ -316,12 +317,32 @@ impl Cliente {
                     air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)
                 };
                 let mut m = modulo(bib, &func)?;
-                let enlazadas: Vec<(String, air::ir::Module)> = todas.iter().filter(|(b, _)| *b != 0).map(|(b, n)| Ok((n.clone(), modulo(*b, n)?))).collect::<std::io::Result<_>>()?;
+                let enlazadas: Vec<(String, air::ir::Module)> = todas
+                    .iter()
+                    .filter(|(b, _, _)| *b != 0)
+                    .map(|(b, n, v)| {
+                        let mut o = modulo(*b, n)?;
+                        if v != n {
+                            for f in &mut o.functions {
+                                if !f.is_proto && f.name == *n {
+                                    f.name = v.clone();
+                                }
+                            }
+                        }
+                        Ok((v.clone(), o))
+                    })
+                    .collect::<std::io::Result<_>>()?;
                 air::enlazar_externas(&mut m, &enlazadas).map_err(|er| io(format!("{func}: {er}")))?;
-                air::fijar_visibles(&mut m, &todas.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>());
+                air::fijar_visibles(&mut m, &todas.iter().map(|(_, _, v)| v.clone()).collect::<Vec<_>>());
                 let ent = air::entradas(&m).into_iter().next().ok_or_else(|| io("sin punto de entrada".into()))?;
-                let t = spirv::traducir(&m, &ent, &Default::default()).map_err(|er| io(format!("{func}: {er}")))?;
-                let desplazada = spirv::traducir(&m, &ent, &spirv::Opciones { desplazamientos: true, ..Default::default() }).ok();
+                let mut constantes = cc;
+                for fc in air::fc::constantes(&m) {
+                    if let Some((_, v)) = nc.iter().find(|(n, _)| *n == fc.nombre) {
+                        constantes.insert(fc.indice, v.clone());
+                    }
+                }
+                let t = spirv::traducir(&m, &ent, &spirv::Opciones { constantes: constantes.clone(), ..Default::default() }).map_err(|er| io(format!("{func}: {er}")))?;
+                let desplazada = spirv::traducir(&m, &ent, &spirv::Opciones { constantes, desplazamientos: true, ..Default::default() }).ok();
                 let mm = self.motor.lock().unwrap();
                 e.u32(32).u32(mm.gpu.props.limits.max_compute_work_group_invocations.min(1024)).u32(0);
                 drop(mm);
@@ -441,16 +462,16 @@ impl Cliente {
                 }
                 let (fmt_prof, _topo) = (l.u32()?, l.u32()?);
                 // funciones enlazadas (linkedFunctions) del vertex y del fragment; los clientes viejos no las mandan
-                let mut enlazadas: [Vec<(u32, String)>; 2] = Default::default();
+                let mut enlazadas: [Vec<(u32, String, String)>; 2] = Default::default();
                 let mut nombres_visibles: [Vec<String>; 2] = Default::default();
                 for k in 0..2 {
                     let Ok(n) = l.u32() else { break };
                     for _ in 0..n {
-                        let (b, nombre) = (l.u32()?, l.texto()?);
+                        let (b, nombre, visible) = (l.u32()?, l.texto()?, l.texto()?);
                         let _ = leer_constantes(&mut l)?;
-                        nombres_visibles[k].push(nombre.clone());
+                        nombres_visibles[k].push(visible.clone());
                         if b != 0 {
-                            enlazadas[k].push((b, nombre));
+                            enlazadas[k].push((b, nombre, visible));
                         }
                     }
                 }
@@ -460,7 +481,22 @@ impl Cliente {
                     let f = b.funciones.iter().find(|f| f.nombre == func).ok_or_else(|| io(format!("la biblioteca no tiene «{func}»")))?;
                     air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)
                 };
-                let modulos_enlazados = |k: usize| -> std::io::Result<Vec<(String, air::ir::Module)>> { enlazadas[k].iter().map(|(b, n)| Ok((n.clone(), modulo(*b, n)?))).collect() };
+                let modulos_enlazados = |k: usize| -> std::io::Result<Vec<(String, air::ir::Module)>> {
+                    enlazadas[k]
+                        .iter()
+                        .map(|(b, n, v)| {
+                            let mut o = modulo(*b, n)?;
+                            if v != n {
+                                for f in &mut o.functions {
+                                    if !f.is_proto && f.name == *n {
+                                        f.name = v.clone();
+                                    }
+                                }
+                            }
+                            Ok((v.clone(), o))
+                        })
+                        .collect()
+                };
                 let (en_v, en_f) = (modulos_enlazados(0)?, modulos_enlazados(1)?);
                 let traducir = |bib: u32, func: &str, op: &spirv::Opciones, por_nombre: &[(String, V)]| -> std::io::Result<spirv::Traduccion> {
                     let mut m = modulo(bib, func)?;

@@ -513,9 +513,15 @@ extern "C-unwind" fn bib_funcion_descriptor(this: Id, cmd: Sel, desc: Id, error:
         poner_error(error, "MTLFunctionDescriptor nulo");
         return std::ptr::null_mut();
     }
-    // SAFETY: desc es un MTLFunctionDescriptor (propiedades name y constantValues).
-    let (nombre, valores): (Id, Id) = unsafe { (objc::m0(desc, "name"), objc::m0(desc, "constantValues")) };
-    bib_funcion_constantes(this, cmd, nombre, valores, error)
+    // SAFETY: desc es un MTLFunctionDescriptor (propiedades name, specializedName y constantValues).
+    let (nombre, alias, valores): (Id, Id, Id) = unsafe { (objc::m0(desc, "name"), objc::m0(desc, "specializedName"), objc::m0(desc, "constantValues")) };
+    let f = bib_funcion_constantes(this, cmd, nombre, valores, error);
+    if let Some(fs) = estado::<Funcion>(f) {
+        if !alias.is_null() {
+            fs.alias = objc::texto(alias);
+        }
+    }
+    f
 }
 
 // ------------------------------------------------------------------ pipeline de render
@@ -643,8 +649,23 @@ fn nuevo_pipeline_render(d: Id, error: *mut Id) -> Id {
             }
             e.u32(fs.len() as u32);
             for f in fs {
-                visibles[k].push(clases::nombre_funcion(f).unwrap_or((0, String::new())));
-                funcion(f, &mut e);
+                match estado::<Funcion>(f) {
+                    Some(f_est) => {
+                        let bib = estado::<clases::Biblioteca>(f_est.biblioteca).map(|b| b.id).unwrap_or(0);
+                        let visible = if f_est.alias.is_empty() { &f_est.nombre } else { &f_est.alias };
+                        visibles[k].push((bib, visible.clone()));
+                        e.u32(bib).texto(&f_est.nombre).texto(visible);
+                        if f_est.constantes.is_empty() {
+                            e.u32(0);
+                        } else {
+                            e.0.extend_from_slice(&f_est.constantes);
+                        }
+                    }
+                    None => {
+                        visibles[k].push((0, String::new()));
+                        e.u32(0).texto("").texto("").u32(0);
+                    }
+                }
             }
         }
         e.u32(objc::m0::<u64>(d, "stencilAttachmentPixelFormat") as u32);

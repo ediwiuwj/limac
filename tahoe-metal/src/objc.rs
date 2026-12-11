@@ -38,6 +38,8 @@ extern "C" {
     /// Apunta en /tmp/msgSends-<pid> cada mensaje que no está en la caché de métodos (en la práctica, cada par clase y
     /// selector la primera vez).
     pub fn instrumentObjcMessageSends(si: Bool);
+    pub fn objc_autoreleasePoolPush() -> *mut c_void;
+    pub fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
 /// Selector por nombre.
