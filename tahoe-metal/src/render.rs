@@ -105,6 +105,8 @@ pub struct Textura {
     purgeable: u64,
     superficie: Id,
     plano: u64,
+    /// textura padre si es una vista (`newTextureViewWithPixelFormat:...`), retenida
+    padre: Id,
     etiqueta: Id,
     /// el heap del que sale (o nada), con su sitio en él
     pub(crate) en_heap: Option<crate::memoria::EnHeap>,
@@ -113,12 +115,15 @@ con_etiqueta!(Textura);
 
 impl Drop for Textura {
     fn drop(&mut self) {
-        crate::memoria::descontar(tam_estimado(self));
+        if self.padre.is_null() {
+            crate::memoria::descontar(tam_estimado(self));
+        }
         clases::liberar_en_servidor(clase::TEXTURA, self.id);
         if !self.superficie.is_null() {
             // SAFETY: IOSurface retenida al crear la textura (CFRetain/CFRelease son retain/release).
             unsafe { objc::m0::<()>(self.superficie, "release") };
         }
+        soltar(self.padre);
         soltar(self.etiqueta);
     }
 }
@@ -196,9 +201,60 @@ pub(crate) fn nueva_textura(desc: Id, superficie: Id, plano: u64) -> Id {
         return std::ptr::null_mut();
     }
     let superficie = retener(superficie);
-    let t = Textura { id, tipo, formato, ancho, alto, prof: prof.max(1), niveles: niveles.max(1), capas: capas.max(1), muestras: muestras.max(1), uso, almacen, purgeable: 2, superficie, plano, etiqueta: std::ptr::null_mut(), en_heap: None };
+    let t = Textura { id, tipo, formato, ancho, alto, prof: prof.max(1), niveles: niveles.max(1), capas: capas.max(1), muestras: muestras.max(1), uso, almacen, purgeable: 2, superficie, plano, padre: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), en_heap: None };
     crate::memoria::contar(tam_estimado(&t));
     crear(&clases_render().textura, t)
+}
+
+fn nueva_textura_vista(this: Id, formato: u64, tipo: u64, niveles: clases::NSRange, capas: clases::NSRange) -> Id {
+    let Some(orig) = estado::<Textura>(this) else { return std::ptr::null_mut() };
+    let (padre_id, orig_ancho, orig_alto, orig_prof, orig_muestras, orig_uso, orig_almacen, orig_sup, orig_plano) =
+        (orig.id, orig.ancho, orig.alto, orig.prof, orig.muestras, orig.uso, orig.almacen, orig.superficie, orig.plano);
+    let n0 = niveles.loc.min(orig.niveles.saturating_sub(1));
+    let nv = niveles.len.max(1).min(orig.niveles.saturating_sub(n0)).max(1);
+    let c0 = capas.loc.min(orig.capas.saturating_sub(1));
+    let cp = capas.len.max(1).min(orig.capas.saturating_sub(c0)).max(1);
+    let id = nuevo_id();
+    let mut e = Escritor::default();
+    e.u32(id).u32(padre_id).u32(tipo as u32).u32(formato as u32).u32(n0 as u32).u32(nv as u32).u32(c0 as u32).u32(cp as u32);
+    if let Err(er) = pedir(tipo::TEXTURA_VISTA, &e.0) {
+        registro(&format!("vista de textura {padre_id} formato {formato}: {er}"));
+        return std::ptr::null_mut();
+    }
+    let t = Textura {
+        id,
+        tipo,
+        formato,
+        ancho: (orig_ancho >> n0).max(1),
+        alto: (orig_alto >> n0).max(1),
+        prof: (orig_prof >> n0).max(1),
+        niveles: nv,
+        capas: cp,
+        muestras: orig_muestras,
+        uso: orig_uso,
+        almacen: orig_almacen,
+        purgeable: 2,
+        superficie: retener(orig_sup),
+        plano: orig_plano,
+        padre: retener(this),
+        etiqueta: std::ptr::null_mut(),
+        en_heap: None,
+    };
+    crear(&clases_render().textura, t)
+}
+
+extern "C-unwind" fn tex_vista_fmt(this: Id, _cmd: Sel, formato: u64) -> Id {
+    let Some(t) = estado::<Textura>(this) else { return std::ptr::null_mut() };
+    let (tipo, nv, cp) = (t.tipo, t.niveles, t.capas);
+    nueva_textura_vista(this, formato, tipo, clases::NSRange { loc: 0, len: nv }, clases::NSRange { loc: 0, len: cp })
+}
+
+extern "C-unwind" fn tex_vista_rango(this: Id, _cmd: Sel, formato: u64, tipo: u64, niveles: clases::NSRange, capas: clases::NSRange) -> Id {
+    nueva_textura_vista(this, formato, tipo, niveles, capas)
+}
+
+extern "C-unwind" fn tex_padre(this: Id, _cmd: Sel) -> Id {
+    estado::<Textura>(this).map(|t| t.padre).unwrap_or(std::ptr::null_mut())
 }
 
 extern "C-unwind" fn dev_textura(_this: Id, _cmd: Sel, desc: Id) -> Id {
@@ -503,6 +559,7 @@ extern "C-unwind" fn bib_funcion_constantes(this: Id, cmd: Sel, nombre: Id, valo
     }
     if let Some(fs) = estado::<Funcion>(f) {
         fs.constantes = serializar_constantes(valores);
+        fs.hash = clases::calcular_hash(fs.biblioteca, &fs.nombre, &fs.alias, &fs.constantes);
     }
     f
 }
@@ -519,6 +576,7 @@ extern "C-unwind" fn bib_funcion_descriptor(this: Id, cmd: Sel, desc: Id, error:
     if let Some(fs) = estado::<Funcion>(f) {
         if !alias.is_null() {
             fs.alias = objc::texto(alias);
+            fs.hash = clases::calcular_hash(fs.biblioteca, &fs.nombre, &fs.alias, &fs.constantes);
         }
     }
     f
@@ -1162,7 +1220,9 @@ pub fn registrar(dispositivo: Class) {
         ("didModifyData", clases::nada as Imp, "v@:"),
         ("setResponsibleProcess:", clases::nada_u as Imp, "v@:i"),
         ("iosurfacePlane", tex_plano as Imp, "Q@:"),
-        ("parentTexture", tex_nil as Imp, "@@:"),
+        ("parentTexture", tex_padre as Imp, "@@:"),
+        ("newTextureViewWithPixelFormat:", tex_vista_fmt as Imp, "@@:Q"),
+        ("newTextureViewWithPixelFormat:textureType:levels:slices:", tex_vista_rango as Imp, "@@:QQ{_NSRange=QQ}{_NSRange=QQ}"),
         ("buffer", tex_nil as Imp, "@@:"),
         ("rootResource", tex_nil as Imp, "@@:"),
         ("isFramebufferOnly", tex_no as Imp, "c@:"),

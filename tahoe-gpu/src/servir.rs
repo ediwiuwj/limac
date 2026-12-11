@@ -92,6 +92,8 @@ fn sin_alinear(t: &spirv::Traduccion, en: &Enlaces, alin: u64) -> bool {
 struct TexturaServidor {
     t: Textura,
     superficie: Option<(BufferCompartido, u64, u64)>,
+    /// ruta, bpr y desplazamiento de la IOSurface (para vistas que comparten la misma textura)
+    sup_info: Option<(String, u64, u64)>,
 }
 
 /// Pipeline de render: las dos etapas traducidas y su descripción; uno de Vulkan por topología.
@@ -388,6 +390,10 @@ impl Cliente {
                 let off = if l.quedan() >= 8 { l.u64()? } else { 0 };
                 self.textura(id, t, f, w, h, d.max(1), nv.max(1), cp.max(1), muestras, &sup, bpr, off).map_err(io)?;
             }
+            tipo::TEXTURA_VISTA => {
+                let (id, padre, tipo, fmt, n0, nv, c0, cp) = (l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?);
+                self.textura_vista(id, padre, tipo, fmt, n0, nv, c0, cp).map_err(io)?;
+            }
             tipo::TEXTURA_SUBIR | tipo::TEXTURA_BAJAR => {
                 let id = l.u32()?;
                 let (nivel, capa, x, y) = (l.u32()?, l.u32()?, l.u32()?, l.u32()?);
@@ -566,6 +572,7 @@ impl Cliente {
             // A8Unorm: Metal lo muestrea como (0, 0, 0, a); el texto de CoreAnimation lee `.a`.
             m.muestrear_como_alfa(&mut t)?;
         }
+        let sup_info = if sup.is_empty() { None } else { Some((sup.to_string(), bpr, off)) };
         let superficie = if sup.is_empty() {
             None
         } else {
@@ -575,7 +582,28 @@ impl Cliente {
             Some((BufferCompartido { ptr, len, buf: Some(buf) }, bpr, off))
         };
         drop(m);
-        self.texturas.insert(id, TexturaServidor { t, superficie });
+        self.texturas.insert(id, TexturaServidor { t, superficie, sup_info });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn textura_vista(&mut self, id: u32, padre: u32, tipo: u32, fmt: u32, nivel0: u32, niveles: u32, capa0: u32, capas: u32) -> Res<()> {
+        let forma = formatos::forma(tipo).ok_or_else(|| format!("MTLTextureType {tipo} sin soporte"))?;
+        let (vf, _) = formatos::pixel(fmt).ok_or_else(|| format!("MTLPixelFormat {fmt} sin soporte"))?;
+        let orig = self.texturas.get(&padre).ok_or_else(|| format!("textura padre {padre} desconocida"))?;
+        let sup_info = orig.sup_info.clone();
+        let m = self.motor.lock().unwrap();
+        let t = m.vista_textura(&orig.t, forma, vf, nivel0, niveles, capa0, capas, fmt == 1)?;
+        let superficie = if let Some((ref ruta, bpr, off)) = sup_info {
+            let (ptr, len) = proyectar(ruta, None)?;
+            // SAFETY: proyección de len bytes que vive lo que la vista.
+            let buf = unsafe { m.buffer_en(ptr, len)? };
+            Some((BufferCompartido { ptr, len, buf: Some(buf) }, bpr, off))
+        } else {
+            None
+        };
+        drop(m);
+        self.texturas.insert(id, TexturaServidor { t, superficie, sup_info });
         Ok(())
     }
 
@@ -614,7 +642,8 @@ impl Cliente {
         self.bibliotecas.clear();
         let m = self.motor.clone();
         let m = m.lock().unwrap();
-        for (_, t) in self.texturas.drain() {
+        let (vistas, duenas): (Vec<_>, Vec<_>) = self.texturas.drain().map(|(_, t)| t).partition(|t| !t.t.dueno);
+        for t in vistas.into_iter().chain(duenas) {
             t.t.destruir(&m);
             if let Some((mut s, _, _)) = t.superficie {
                 if let Some(b) = s.buf.take() {

@@ -118,6 +118,33 @@ extern "C-unwind" fn biblioteca_url(_this: Id, _cmd: Sel, url: Id, error: *mut I
     let ruta = objc::texto(unsafe { objc::m0(url, "path") });
     biblioteca_ruta(&ruta, error)
 }
+fn biblioteca_de_bundle(bundle: Id, error: *mut Id) -> Id {
+    clases::limpiar_error(error);
+    if bundle.is_null() {
+        clases::poner_error(error, "bundle nulo para default.metallib");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: bundle es un NSBundle válido.
+    let ruta: Id = unsafe { objc::m2(bundle, "pathForResource:ofType:", objc::nsstring("default"), objc::nsstring("metallib")) };
+    if ruta.is_null() {
+        clases::poner_error(error, "default.metallib no encontrada en el bundle");
+        return std::ptr::null_mut();
+    }
+    biblioteca_ruta(&objc::texto(ruta), error)
+}
+extern "C-unwind" fn biblioteca_defecto(_this: Id, _cmd: Sel) -> Id {
+    // SAFETY: NSBundle +mainBundle siempre existe con Foundation.
+    let main: Id = unsafe { objc::m0(objc::clase("NSBundle"), "mainBundle") };
+    biblioteca_de_bundle(main, std::ptr::null_mut())
+}
+extern "C-unwind" fn biblioteca_bundle(_this: Id, _cmd: Sel, bundle: Id, error: *mut Id) -> Id {
+    biblioteca_de_bundle(bundle, error)
+}
+extern "C-unwind" fn biblioteca_stitched(_this: Id, _cmd: Sel, _desc: Id, error: *mut Id) -> Id {
+    clases::limpiar_error(error);
+    clases::poner_error(error, "MTLStitchedLibraryDescriptor no soportado");
+    std::ptr::null_mut()
+}
 extern "C-unwind" fn nuevo_heap(_this: Id, _cmd: Sel, desc: Id) -> Id {
     clases::nuevo_heap(desc)
 }
@@ -364,6 +391,9 @@ extern "C" fn registrar() {
             ("newLibraryWithData:error:", biblioteca_datos as *const c_void, "@@:@^@"),
             ("newLibraryWithFile:error:", biblioteca_archivo as *const c_void, "@@:@^@"),
             ("newLibraryWithURL:error:", biblioteca_url as *const c_void, "@@:@^@"),
+            ("newDefaultLibrary", biblioteca_defecto as *const c_void, "@@:"),
+            ("newDefaultLibraryWithBundle:error:", biblioteca_bundle as *const c_void, "@@:@^@"),
+            ("newLibraryWithStitchedDescriptor:error:", biblioteca_stitched as *const c_void, "@@:@^@"),
             ("newComputePipelineStateWithFunction:error:", pipeline_funcion as *const c_void, "@@:@^@"),
             ("newComputePipelineStateWithFunction:options:reflection:error:", pipeline_funcion_opciones as *const c_void, "@@:@Q^@^@"),
             ("newComputePipelineStateWithDescriptor:error:", pipeline_desc as *const c_void, "@@:@^@"),

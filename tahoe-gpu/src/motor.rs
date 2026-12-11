@@ -68,6 +68,8 @@ pub struct Textura {
     pub muestras: u32,
     /// niveles de mipmap (1 si no tiene)
     pub niveles: u32,
+    /// true si esta textura es dueña de `image` y `mem` (false para vistas de otra textura)
+    pub dueno: bool,
     pub(crate) image: vk::Image,
     mem: vk::DeviceMemory,
     pub vista: vk::ImageView,
@@ -366,8 +368,12 @@ impl Motor {
         let capas = if cubo { capas.max(1) * 6 } else if matches!(forma, Forma::D1Array | Forma::D2Array) { capas.max(1) } else { 1 };
         // SAFETY: objetos de este dispositivo.
         unsafe {
+            let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+            if cubo {
+                flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+            }
             let ci = vk::ImageCreateInfo::default()
-                .flags(if cubo { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+                .flags(flags)
                 .image_type(tipo)
                 .format(formato)
                 .extent(vk::Extent3D { width: ancho, height: alto, depth: prof })
@@ -386,7 +392,7 @@ impl Motor {
             let niveles_eff = if muestras > 1 { 1 } else { niveles.max(1) };
             let sr = vk::ImageSubresourceRange::default().aspect_mask(aspecto).level_count(niveles_eff).layer_count(capas);
             let vista = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vista_t).format(formato).subresource_range(sr), None).map_err(err("vkCreateImageView"))?;
-            let t = Textura { ancho, alto, prof, capas, formato, bpp, muestras, niveles: niveles_eff, image, mem, vista, vista_muestreo: vista };
+            let t = Textura { ancho, alto, prof, capas, formato, bpp, muestras, niveles: niveles_eff, dueno: true, image, mem, vista, vista_muestreo: vista };
             // todas las texturas viven en GENERAL (se leen, muestrean y escriben sin más transiciones)
             self.una_vez(|d, cb| {
                 let b = [vk::ImageMemoryBarrier::default().image(image).subresource_range(sr).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::GENERAL).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
@@ -426,6 +432,73 @@ impl Motor {
         }
         .map_err(err("vkCreateImageView"))?;
         Ok(())
+    }
+
+    /// Vista sobre la misma `vk::Image` de otra textura (newTextureViewWithPixelFormat:...), con distinto formato,
+    /// tipo o subrango de niveles/capas. No es dueña de `image` ni de `mem`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vista_textura(&self, orig: &Textura, forma: Forma, formato: vk::Format, nivel0: u32, niveles: u32, capa0: u32, capas: u32, como_alfa: bool) -> Res<Textura> {
+        let bpp = crate::formatos::bytes_de(formato).unwrap_or(orig.bpp);
+        let vista_t = match forma {
+            Forma::D1 => vk::ImageViewType::TYPE_1D,
+            Forma::D1Array => vk::ImageViewType::TYPE_1D_ARRAY,
+            Forma::D2 => vk::ImageViewType::TYPE_2D,
+            Forma::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
+            Forma::D3 => vk::ImageViewType::TYPE_3D,
+            Forma::Cubo => vk::ImageViewType::CUBE,
+            Forma::CuboArray => vk::ImageViewType::CUBE_ARRAY,
+        };
+        let nivel0 = nivel0.min(orig.niveles.saturating_sub(1));
+        let niveles_eff = niveles.max(1).min(orig.niveles.saturating_sub(nivel0)).max(1);
+        let capa0 = capa0.min(orig.capas.saturating_sub(1));
+        let capas_eff = capas.max(1).min(orig.capas.saturating_sub(capa0)).max(1);
+        let aspecto = crate::formatos::aspecto(formato);
+        let sr = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspecto)
+            .base_mip_level(nivel0)
+            .level_count(niveles_eff)
+            .base_array_layer(capa0)
+            .layer_count(capas_eff);
+        // SAFETY: `orig.image` es una imagen viva creada con MUTABLE_FORMAT.
+        let vista = unsafe {
+            self.gpu.device.create_image_view(
+                &vk::ImageViewCreateInfo::default().image(orig.image).view_type(vista_t).format(formato).subresource_range(sr),
+                None,
+            )
+        }
+        .map_err(err("vkCreateImageView(vista)"))?;
+        let vista_muestreo = if como_alfa {
+            let c = vk::ComponentMapping {
+                r: vk::ComponentSwizzle::ZERO,
+                g: vk::ComponentSwizzle::ZERO,
+                b: vk::ComponentSwizzle::ZERO,
+                a: vk::ComponentSwizzle::R,
+            };
+            unsafe {
+                self.gpu.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default().image(orig.image).view_type(vista_t).format(formato).components(c).subresource_range(sr),
+                    None,
+                )
+            }
+            .map_err(err("vkCreateImageView(vista alfa)"))?
+        } else {
+            vista
+        };
+        Ok(Textura {
+            ancho: (orig.ancho >> nivel0).max(1),
+            alto: (orig.alto >> nivel0).max(1),
+            prof: (orig.prof >> nivel0).max(1),
+            capas: capas_eff,
+            formato,
+            bpp,
+            muestras: orig.muestras,
+            niveles: niveles_eff,
+            dueno: false,
+            image: orig.image,
+            mem: orig.mem,
+            vista,
+            vista_muestreo,
+        })
     }
 
     /// `generateMipmapsForTexture:`: cada nivel a partir del anterior con vkCmdBlitImage.
@@ -672,8 +745,10 @@ impl Textura {
                 m.gpu.device.destroy_image_view(self.vista_muestreo, None);
             }
             m.gpu.device.destroy_image_view(self.vista, None);
-            m.gpu.device.destroy_image(self.image, None);
-            m.gpu.device.free_memory(self.mem, None);
+            if self.dueno {
+                m.gpu.device.destroy_image(self.image, None);
+                m.gpu.device.free_memory(self.mem, None);
+            }
         }
     }
 }

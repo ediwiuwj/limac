@@ -590,9 +590,34 @@ pub struct Funcion {
     pub(crate) alias: String,
     /// function constants dadas (newFunctionWithName:constantValues:error:): ya serializadas para el servidor
     pub(crate) constantes: Vec<u8>,
+    /// hash determinista de 32 bytes para `-[MTLFunction bitCodeHash]` (usado por Metal stitching/CoreImage)
+    pub(crate) hash: [u8; 32],
     etiqueta: Id,
 }
 etiqueta_de!(Funcion);
+
+/// Calcula un hash determinista de 32 bytes para `bitCodeHash` a partir de la biblioteca, nombre, alias y constantes.
+pub(crate) fn calcular_hash(biblioteca: Id, nombre: &str, alias: &str, constantes: &[u8]) -> [u8; 32] {
+    let bib_id = estado::<Biblioteca>(biblioteca).map(|b| b.id).unwrap_or(0);
+    let mut out = [0u8; 32];
+    for (k, chunk) in out.chunks_exact_mut(8).enumerate() {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325u64.wrapping_add((k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut mezclar = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mezclar(&bib_id.to_le_bytes());
+        mezclar(nombre.as_bytes());
+        mezclar(alias.as_bytes());
+        mezclar(constantes);
+        chunk.copy_from_slice(&h.to_le_bytes());
+    }
+    out
+}
 
 impl Drop for Funcion {
     fn drop(&mut self) {
@@ -608,7 +633,8 @@ extern "C-unwind" fn biblioteca_funcion(this: Id, _cmd: Sel, nombre: Id) -> Id {
         registro(&format!("newFunctionWithName:{n}: no está en la biblioteca"));
         return std::ptr::null_mut();
     }
-    crear(&clases().funcion, Funcion { biblioteca: retener(this), nombre: n, alias: String::new(), constantes: Vec::new(), etiqueta: std::ptr::null_mut() })
+    let hash = calcular_hash(this, &n, "", &[]);
+    crear(&clases().funcion, Funcion { biblioteca: retener(this), nombre: n, alias: String::new(), constantes: Vec::new(), hash, etiqueta: std::ptr::null_mut() })
 }
 
 extern "C-unwind" fn biblioteca_nombres(this: Id, _cmd: Sel) -> Id {
@@ -620,6 +646,11 @@ extern "C-unwind" fn biblioteca_nombres(this: Id, _cmd: Sel) -> Id {
 
 extern "C-unwind" fn funcion_nombre(this: Id, _cmd: Sel) -> Id {
     estado::<Funcion>(this).map(|f| objc::nsstring(&f.nombre)).unwrap_or(std::ptr::null_mut())
+}
+
+extern "C-unwind" fn funcion_bitcode_hash(this: Id, _cmd: Sel) -> *const [u8; 32] {
+    static CERO: [u8; 32] = [0; 32];
+    estado::<Funcion>(this).map(|f| &f.hash as *const [u8; 32]).unwrap_or(&CERO)
 }
 
 /// MTLFunctionTypeKernel (por ahora solo cómputo)
@@ -661,7 +692,13 @@ pub(crate) fn nombre_funcion(f: Id) -> Option<(u32, String)> {
 pub fn nuevo_pipeline_enlazado(funcion: Id, enlazadas: &[Id], error: *mut Id) -> Id {
     limpiar_error(error);
     let Some(f) = estado::<Funcion>(funcion) else {
-        poner_error(error, "la función no es de este dispositivo");
+        let desc = if funcion.is_null() {
+            "nil".to_string()
+        } else {
+            // SAFETY: objeto ObjC.
+            unsafe { std::ffi::CStr::from_ptr(objc::class_getName(objc::object_getClass(funcion))).to_string_lossy().into_owned() }
+        };
+        poner_error(error, &format!("la función no es de este dispositivo ({desc})"));
         return std::ptr::null_mut();
     };
     let Some(b) = estado::<Biblioteca>(f.biblioteca) else { return std::ptr::null_mut() };
@@ -1136,7 +1173,11 @@ pub fn registrar() {
     ];
     comunes(&mut biblioteca);
     etiquetas!(biblioteca, Biblioteca);
-    let mut funcion: Vec<Metodo> = vec![("name", funcion_nombre as Imp, "@@:"), ("functionType", funcion_tipo as Imp, "Q@:")];
+    let mut funcion: Vec<Metodo> = vec![
+        ("name", funcion_nombre as Imp, "@@:"),
+        ("functionType", funcion_tipo as Imp, "Q@:"),
+        ("bitCodeHash", funcion_bitcode_hash as Imp, "r^{?=[32C]}@:"),
+    ];
     comunes(&mut funcion);
     etiquetas!(funcion, Funcion);
     let mut pipeline: Vec<Metodo> = vec![

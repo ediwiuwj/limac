@@ -61,6 +61,9 @@ pub mod tipo {
     /// En el argument buffer, cada recurso ocupa 8 bytes: el número de textura o de sampler, o `número de buffer << 32
     /// | desplazamiento` (lo que dan gpuResourceID y gpuAddress).
     pub const ARGUMENTOS: u32 = 12;
+    /// driver → servidor: vista sobre otra textura (newTextureViewWithPixelFormat:...) {u32 id, u32 padre, u32 tipo,
+    /// u32 formato, u32 nivel0, u32 niveles, u32 capa0, u32 capas}. Respuesta vacía.
+    pub const TEXTURA_VISTA: u32 = 13;
     /// servidor → driver: error (texto).
     pub const ERROR: u32 = 0xffff_ffff;
 }

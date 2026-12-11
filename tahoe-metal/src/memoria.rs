@@ -502,13 +502,14 @@ extern "C-unwind" fn ev_escuchar(this: Id, _cmd: Sel, oyente: Id, valor: u64, bl
                 std::thread::sleep(Duration::from_millis(5));
                 let Some(e) = estado::<Evento>(ev) else { break };
                 let Some(cv) = e.valor_compartido() else { break };
-                let (listos, quedan) = {
+                let (listos, actual, quedan) = {
                     let mut g = e.estado.lock().unwrap_or_else(|e| e.into_inner());
-                    let l = if cv > g.valor { g.senalar(cv) } else { Vec::new() };
-                    (l, g.pendientes() > 0)
+                    let actual = cv.max(g.valor);
+                    let l = g.senalar(actual);
+                    (l, actual, g.pendientes() > 0)
                 };
                 for (_, o) in listos {
-                    avisar(ev, o, cv);
+                    avisar(ev, o, actual);
                 }
                 if !quedan {
                     e.vigilando.store(false, Ordering::SeqCst);
