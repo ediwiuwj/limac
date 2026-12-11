@@ -66,9 +66,14 @@ pub struct Textura {
     pub bpp: u32,
     /// muestras por píxel (MSAA; 1 normalmente)
     pub muestras: u32,
+    /// niveles de mipmap (1 si no tiene)
+    pub niveles: u32,
     pub(crate) image: vk::Image,
     mem: vk::DeviceMemory,
     pub vista: vk::ImageView,
+    /// Vista para muestrear: igual que `vista`, salvo en `A8Unorm`, que en Metal se lee como (0, 0, 0, a) y aquí vive
+    /// en `R8`: esta vista reordena los canales a (0, 0, 0, R). Las escrituras usan `vista`.
+    pub vista_muestreo: vk::ImageView,
 }
 
 pub struct PipelineComputo {
@@ -378,9 +383,10 @@ impl Motor {
             let mem = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).map_err(err("vkAllocateMemory"))?;
             d.bind_image_memory(image, mem, 0).map_err(err("vkBindImageMemory"))?;
             let aspecto = crate::formatos::aspecto(formato);
-            let sr = vk::ImageSubresourceRange::default().aspect_mask(aspecto).level_count(if muestras > 1 { 1 } else { niveles.max(1) }).layer_count(capas);
+            let niveles_eff = if muestras > 1 { 1 } else { niveles.max(1) };
+            let sr = vk::ImageSubresourceRange::default().aspect_mask(aspecto).level_count(niveles_eff).layer_count(capas);
             let vista = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vista_t).format(formato).subresource_range(sr), None).map_err(err("vkCreateImageView"))?;
-            let t = Textura { ancho, alto, prof, capas, formato, bpp, muestras, image, mem, vista };
+            let t = Textura { ancho, alto, prof, capas, formato, bpp, muestras, niveles: niveles_eff, image, mem, vista, vista_muestreo: vista };
             // todas las texturas viven en GENERAL (se leen, muestrean y escriben sin más transiciones)
             self.una_vez(|d, cb| {
                 let b = [vk::ImageMemoryBarrier::default().image(image).subresource_range(sr).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::GENERAL).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
@@ -388,6 +394,79 @@ impl Motor {
             })?;
             Ok(t)
         }
+    }
+
+    /// `A8Unorm`: en Metal se muestrea como `(0, 0, 0, a)`, pero en Vulkan vive en `R8_UNORM`. Crea una vista de
+    /// muestreo con swizzle `(0, 0, 0, R)` dejando `vista` intacta para escrituras/adjuntos.
+    pub fn muestrear_como_alfa(&self, t: &mut Textura) -> Res<()> {
+        if t.vista_muestreo != t.vista {
+            return Ok(());
+        }
+        let vista_t = match (t.prof > 1, t.capas > 1) {
+            (true, _) => vk::ImageViewType::TYPE_3D,
+            (false, true) => vk::ImageViewType::TYPE_2D_ARRAY,
+            _ => vk::ImageViewType::TYPE_2D,
+        };
+        let sr = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(t.niveles)
+            .layer_count(t.capas);
+        let c = vk::ComponentMapping {
+            r: vk::ComponentSwizzle::ZERO,
+            g: vk::ComponentSwizzle::ZERO,
+            b: vk::ComponentSwizzle::ZERO,
+            a: vk::ComponentSwizzle::R,
+        };
+        // SAFETY: `t.image` es una imagen viva de este dispositivo.
+        t.vista_muestreo = unsafe {
+            self.gpu.device.create_image_view(
+                &vk::ImageViewCreateInfo::default().image(t.image).view_type(vista_t).format(t.formato).components(c).subresource_range(sr),
+                None,
+            )
+        }
+        .map_err(err("vkCreateImageView"))?;
+        Ok(())
+    }
+
+    /// `generateMipmapsForTexture:`: cada nivel a partir del anterior con vkCmdBlitImage.
+    pub fn mipmaps(&self, t: &Textura) -> Res<()> {
+        if t.niveles <= 1 {
+            return Ok(());
+        }
+        let aspecto = crate::formatos::aspecto(t.formato);
+        if !aspecto.contains(vk::ImageAspectFlags::COLOR) {
+            return Ok(());
+        }
+        // SAFETY: instancia y dispositivo físico válidos.
+        let props = unsafe { self.gpu.instance.get_physical_device_format_properties(self.gpu.phys, t.formato) };
+        let filtro = if props.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
+            vk::Filter::LINEAR
+        } else {
+            vk::Filter::NEAREST
+        };
+        let (image, capas) = (t.image, t.capas);
+        let mut tam = [t.ancho as i32, t.alto as i32, t.prof as i32];
+        self.una_vez(|d, cb| {
+            for nivel in 1..t.niveles {
+                let previo = tam;
+                tam = [(tam[0] / 2).max(1), (tam[1] / 2).max(1), (tam[2] / 2).max(1)];
+                let sr = |n| vk::ImageSubresourceLayers::default().aspect_mask(aspecto).mip_level(n).layer_count(capas);
+                let b = [vk::ImageMemoryBarrier::default()
+                    .image(image)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
+                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspecto).base_mip_level(nivel - 1).level_count(1).layer_count(capas))];
+                let o = |v: [i32; 3]| [vk::Offset3D::default(), vk::Offset3D { x: v[0], y: v[1], z: v[2] }];
+                let r = [vk::ImageBlit::default().src_subresource(sr(nivel - 1)).src_offsets(o(previo)).dst_subresource(sr(nivel)).dst_offsets(o(tam))];
+                // SAFETY: órdenes sobre la imagen de esta textura, dentro del command buffer en grabación.
+                unsafe {
+                    d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &b);
+                    d.cmd_blit_image(cb, image, vk::ImageLayout::GENERAL, image, vk::ImageLayout::GENERAL, &r, filtro);
+                }
+            }
+        })
     }
 
     /// Copia de una región entre una textura y un buffer (subir: buffer → textura). `fila` en texeles (0: justa).
@@ -526,7 +605,7 @@ impl Motor {
                     match recursos.get(&crate::motor::clave(b, i)) {
                         Some(Enlazado::Buffer(buf)) => binfos.push((b, i, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).range(vk::WHOLE_SIZE))),
                         Some(Enlazado::BufferDesde(buf, off)) => binfos.push((b, i, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(*off).range(vk::WHOLE_SIZE))),
-                        Some(Enlazado::Textura(t)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(t.vista).image_layout(vk::ImageLayout::GENERAL))),
+                        Some(Enlazado::Textura(t)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(if ty == vk::DescriptorType::STORAGE_IMAGE { t.vista } else { t.vista_muestreo }).image_layout(vk::ImageLayout::GENERAL))),
                         Some(Enlazado::Sampler(s)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().sampler(*s))),
                         Some(Enlazado::Destino(_)) => {
                             d.destroy_descriptor_pool(pool, None);
@@ -589,6 +668,9 @@ impl Textura {
     pub fn destruir(self, m: &Motor) {
         // SAFETY: nadie usa ya la textura.
         unsafe {
+            if self.vista_muestreo != self.vista {
+                m.gpu.device.destroy_image_view(self.vista_muestreo, None);
+            }
             m.gpu.device.destroy_image_view(self.vista, None);
             m.gpu.device.destroy_image(self.image, None);
             m.gpu.device.free_memory(self.mem, None);

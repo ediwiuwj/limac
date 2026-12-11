@@ -58,6 +58,7 @@ fn probar_destino(rv: &str, rf: &str, enlazadas: &[String]) -> Res<()> {
         prof: Default::default(),
         cull: vk::CullModeFlags::NONE,
         horario: true,
+        relleno: 0,
         sesgo: false,
         muestras: 1,
     })?;
@@ -94,6 +95,7 @@ fn probar_destino(rv: &str, rf: &str, enlazadas: &[String]) -> Res<()> {
                 deltas: [v.desplazamientos.iter().map(|_| (desplazar % alin) as u32).collect(), Vec::new()],
                 tijera: None,
                 referencia: [0, 0],
+                color_mezcla: [0.0; 4],
                 sesgo: [0.0; 3],
             }
         };
@@ -151,6 +153,7 @@ pub fn probar_render(a: Vec<String>) -> Res<()> {
         prof: Default::default(),
         cull: vk::CullModeFlags::NONE,
         horario: true,
+        relleno: 0,
         sesgo: false,
         muestras: 1,
     })?;
@@ -187,6 +190,7 @@ pub fn probar_render(a: Vec<String>) -> Res<()> {
         deltas: Default::default(),
         tijera: None,
         referencia: [0, 0],
+        color_mezcla: [0.0; 4],
         sesgo: [0.0; 3],
     };
     m.pase_render(&colores, None, &[dib])?;

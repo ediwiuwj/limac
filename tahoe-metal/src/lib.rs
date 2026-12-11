@@ -246,6 +246,54 @@ extern "C-unwind" fn nombre(_this: Id, _cmd: Sel) -> Id {
     objc::nsstring(if n.is_empty() { "Tahoe GPU" } else { &n })
 }
 
+static ARQ_DESTINO: OnceLock<usize> = OnceLock::new();
+
+extern "C-unwind" fn arq_cpu_type(_this: Id, _cmd: Sel) -> u32 {
+    0x0100_0007 // CPU_TYPE_X86_64
+}
+extern "C-unwind" fn arq_sub_type(_this: Id, _cmd: Sel) -> u32 {
+    1
+}
+extern "C-unwind" fn arq_driver_version(_this: Id, _cmd: Sel) -> u64 {
+    1
+}
+extern "C-unwind" fn arq_version_combined(_this: Id, _cmd: Sel) -> u32 {
+    0x0001_0000
+}
+
+extern "C-unwind" fn arquitectura_destino(_this: Id, _cmd: Sel) -> Id {
+    let ptr = *ARQ_DESTINO.get_or_init(|| {
+        let base = {
+            let c = objc::clase("MTLTargetDeviceArchitecture");
+            if c.is_null() { objc::clase("NSObject") } else { c }
+        };
+        if base.is_null() {
+            return 0;
+        }
+        // SAFETY: subclase liviana de MTLTargetDeviceArchitecture / NSObject con getters coherentes para MTLLoader.
+        unsafe {
+            let mut cls = objc::clase("TahoeMTLTargetDeviceArchitecture");
+            if cls.is_null() {
+                cls = objc::objc_allocateClassPair(base, c"TahoeMTLTargetDeviceArchitecture".as_ptr(), 0);
+                if !cls.is_null() {
+                    objc::metodo(cls, "cpuType", arq_cpu_type as *const c_void, "I@:");
+                    objc::metodo(cls, "subType", arq_sub_type as *const c_void, "I@:");
+                    objc::metodo(cls, "driverVersion", arq_driver_version as *const c_void, "Q@:");
+                    objc::metodo(cls, "versionCombined", arq_version_combined as *const c_void, "I@:");
+                    objc::objc_registerClassPair(cls);
+                }
+            }
+            if cls.is_null() {
+                return 0;
+            }
+            let a: Id = objc::m0(cls as Id, "alloc");
+            let obj: Id = objc::m0(a, "init");
+            obj as usize
+        }
+    });
+    ptr as Id
+}
+
 extern "C-unwind" fn responde(this: Id, cmd: Sel, s: Sel) -> Bool {
     // SAFETY: NSObject implementa respondsToSelector:.
     let r: Bool = unsafe { objc::super1(this, madre(), cmd, s) };
@@ -295,6 +343,7 @@ extern "C" fn registrar() {
         objc::metodo(cls, "compilerPropagatesThreadPriority:", propagar_prioridad as *const c_void, "v@:c");
         objc::metodo(cls, "_deviceWrapper", envoltorio_dispositivo as *const c_void, "@@:");
         objc::metodo(cls, "registryID", registry_id as *const c_void, "Q@:");
+        objc::metodo(cls, "targetDeviceArchitecture", arquitectura_destino as *const c_void, "@@:");
         objc::metodo(cls, "maxBufferLength", max_buffer as *const c_void, "Q@:");
         objc::metodo(cls, "featureProfile", perfil as *const c_void, "Q@:");
         for (n, imp, t) in [

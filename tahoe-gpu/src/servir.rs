@@ -91,7 +91,7 @@ fn sin_alinear(t: &spirv::Traduccion, en: &Enlaces, alin: u64) -> bool {
 /// de usarla y de vuelta después de escribirla).
 struct TexturaServidor {
     t: Textura,
-    superficie: Option<(BufferCompartido, u64)>,
+    superficie: Option<(BufferCompartido, u64, u64)>,
 }
 
 /// Pipeline de render: las dos etapas traducidas y su descripción; uno de Vulkan por topología.
@@ -263,7 +263,7 @@ impl Cliente {
                         if let Some(t) = self.texturas.remove(&id) {
                             let m = self.motor.lock().unwrap();
                             t.t.destruir(&m);
-                            if let Some((mut s, _)) = t.superficie {
+                            if let Some((mut s, _, _)) = t.superficie {
                                 if let Some(b) = s.buf.take() {
                                     b.destruir(&m);
                                 }
@@ -363,8 +363,9 @@ impl Cliente {
                 let (id, t, f, w, h, d, nv, cp, us) = (l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?);
                 let _ = us;
                 let (sup, bpr) = (l.texto()?, l.u64()?);
-                let muestras = l.u32().unwrap_or(1).max(1);
-                self.textura(id, t, f, w, h, d.max(1), nv.max(1), cp.max(1), muestras, &sup, bpr).map_err(io)?;
+                let muestras = if l.quedan() >= 4 { l.u32()?.max(1) } else { 1 };
+                let off = if l.quedan() >= 8 { l.u64()? } else { 0 };
+                self.textura(id, t, f, w, h, d.max(1), nv.max(1), cp.max(1), muestras, &sup, bpr, off).map_err(io)?;
             }
             tipo::TEXTURA_SUBIR | tipo::TEXTURA_BAJAR => {
                 let id = l.u32()?;
@@ -518,32 +519,44 @@ impl Cliente {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    fn textura(&mut self, id: u32, tipo: u32, fmt: u32, w: u32, h: u32, prof: u32, niveles: u32, capas: u32, muestras: u32, sup: &str, bpr: u64) -> Res<()> {
+    fn textura(&mut self, id: u32, tipo: u32, fmt: u32, w: u32, h: u32, prof: u32, niveles: u32, capas: u32, muestras: u32, sup: &str, bpr: u64, off: u64) -> Res<()> {
         let forma = formatos::forma(tipo).ok_or_else(|| format!("MTLTextureType {tipo} sin soporte"))?;
         let (vf, _) = formatos::pixel(fmt).ok_or_else(|| format!("MTLPixelFormat {fmt} sin soporte"))?;
         let m = self.motor.lock().unwrap();
         // MTLTextureType2DMultisample (4) y 2DMultisampleArray (8): las muestras que diga el descriptor
         let muestras = if matches!(tipo, 4 | 8) { muestras } else { 1 };
-        let t = m.textura_muestras(forma, w, h, prof, capas, niveles, muestras, vf)?;
+        let mut t = m.textura_muestras(forma, w, h, prof, capas, niveles, muestras, vf)?;
+        if fmt == 1 {
+            // A8Unorm: Metal lo muestrea como (0, 0, 0, a); el texto de CoreAnimation lee `.a`.
+            m.muestrear_como_alfa(&mut t)?;
+        }
         let superficie = if sup.is_empty() {
             None
         } else {
             let (ptr, len) = proyectar(sup, None)?;
             // SAFETY: proyección de len bytes que vive lo que la textura.
             let buf = unsafe { m.buffer_en(ptr, len)? };
-            Some((BufferCompartido { ptr, len, buf: Some(buf) }, bpr))
+            Some((BufferCompartido { ptr, len, buf: Some(buf) }, bpr, off))
         };
         drop(m);
         self.texturas.insert(id, TexturaServidor { t, superficie });
         Ok(())
     }
 
-    /// IOSurface → imagen (subir) o imagen → IOSurface.
+    /// IOSurface → imagen (subir) o imagen → IOSurface (respetando el desplazamiento de plano).
     fn sincronizar(m: &Motor, t: &TexturaServidor, subir: bool) -> Res<()> {
-        if let Some((s, bpr)) = &t.superficie {
-            let fila = (*bpr / t.t.bpp.max(1) as u64) as u32;
-            m.copiar_region(&t.t, s.buf.as_ref().unwrap(), 0, fila, 0, 0, [0, 0, 0], [t.t.ancho, t.t.alto, 1], subir)?;
+        if let Some((s, bpr, off)) = &t.superficie {
+            let bpp = u64::from(t.t.bpp.max(1));
+            let bpr_eff = if *bpr > 0 { *bpr } else { u64::from(t.t.ancho) * bpp };
+            let need = (*off as usize).saturating_add((bpr_eff as usize).saturating_mul(t.t.alto as usize));
+            if need > s.len {
+                return Err(format!(
+                    "IOSurface demasiado pequeña para plano: off={} bpr={} {}x{} (necesita {} B, hay {} B)",
+                    off, bpr_eff, t.t.ancho, t.t.alto, need, s.len
+                ));
+            }
+            let fila = (bpr_eff / bpp) as u32;
+            m.copiar_region(&t.t, s.buf.as_ref().unwrap(), *off, fila, 0, 0, [0, 0, 0], [t.t.ancho, t.t.alto, 1], subir)?;
         }
         Ok(())
     }
@@ -567,7 +580,7 @@ impl Cliente {
         let m = m.lock().unwrap();
         for (_, t) in self.texturas.drain() {
             t.t.destruir(&m);
-            if let Some((mut s, _)) = t.superficie {
+            if let Some((mut s, _, _)) = t.superficie {
                 if let Some(b) = s.buf.take() {
                     b.destruir(&m);
                 }
@@ -706,6 +719,28 @@ impl Cliente {
                         m.copiar_region(&tx.t, ba, off, fila, nivel, capa, [ox, oy, oz], [w, h, d.max(1)], true)?;
                         Self::sincronizar(&m, tx, false)?;
                     }
+                    orden::MIPMAPS => {
+                        let id = l.u32().map_err(e)?;
+                        let tx = self.texturas.get(&id).ok_or("textura de mipmaps desconocida")?;
+                        Self::sincronizar(&m, tx, true)?;
+                        m.mipmaps(&tx.t)?;
+                    }
+                    orden::COPIA_TEX_BUF => {
+                        let tex_id = l.u32().map_err(e)?;
+                        let capa = l.u32().map_err(e)?;
+                        let nivel = l.u32().map_err(e)?;
+                        let (ox, oy, oz) = (l.u32().map_err(e)? as i32, l.u32().map_err(e)? as i32, l.u32().map_err(e)? as i32);
+                        let (w, h, d) = (l.u32().map_err(e)?, l.u32().map_err(e)?, l.u32().map_err(e)?);
+                        let buf_id = l.u32().map_err(e)?;
+                        let off = l.u64().map_err(e)?;
+                        let bpr = l.u32().map_err(e)?;
+                        let tx = self.texturas.get(&tex_id).ok_or("textura de origen desconocida")?;
+                        let bb = self.buffers.get(&buf_id).and_then(|x| x.buf.as_ref()).ok_or("buffer de destino desconocido")?;
+                        Self::sincronizar(&m, tx, true)?;
+                        let bpp = tx.t.bpp.max(1);
+                        let fila = if bpr > 0 { bpr / bpp } else { w };
+                        m.copiar_region(&tx.t, bb, off, fila, nivel, capa, [ox, oy, oz], [w, h, d.max(1)], false)?;
+                    }
                     orden::FIN => {
                         enl = Default::default();
                         pipeline = None;
@@ -754,6 +789,12 @@ impl Cliente {
                         est.prof = ProfEstado::de_palabras(&v);
                     }
                     orden::REFERENCIA => est.referencia = [l.u32().map_err(e)?, l.u32().map_err(e)?],
+                    orden::COLOR_MEZCLA => {
+                        for x in est.color_mezcla.iter_mut() {
+                            *x = f32::from_bits(l.u32().map_err(e)?);
+                        }
+                    }
+                    orden::RELLENO => est.relleno = l.u32().map_err(e)?,
                     orden::SESGO => {
                         for x in est.sesgo.iter_mut() {
                             *x = f32::from_bits(l.u32().map_err(e)?);
@@ -975,6 +1016,7 @@ impl Cliente {
                     prof: d.est.prof,
                     cull: d.est.cull,
                     horario: d.est.horario,
+                    relleno: d.est.relleno,
                     sesgo: d.est.sesgo != [0.0; 3],
                     muestras: r.muestras,
                 })?;
@@ -1085,6 +1127,7 @@ impl Cliente {
                 viewport: vp,
                 tijera: d.est.tijera,
                 referencia: d.est.referencia,
+                color_mezcla: d.est.color_mezcla,
                 sesgo: d.est.sesgo,
                 deltas,
             });
@@ -1163,13 +1206,14 @@ struct Variante {
     topologia: i32,
     cull: u32,
     horario: bool,
+    relleno: u32,
     prof: ProfEstado,
     sesgo: bool,
 }
 
 impl Variante {
     fn de(d: &DibujoDesc) -> Variante {
-        Variante { topologia: formatos::topologia(d.prim).as_raw(), cull: d.est.cull.as_raw(), horario: d.est.horario, prof: d.est.prof, sesgo: d.est.sesgo != [0.0; 3] }
+        Variante { topologia: formatos::topologia(d.prim).as_raw(), cull: d.est.cull.as_raw(), horario: d.est.horario, relleno: d.est.relleno, prof: d.est.prof, sesgo: d.est.sesgo != [0.0; 3] }
     }
 }
 
@@ -1181,9 +1225,12 @@ struct EstadoRender {
     tijera: Option<[i32; 4]>,
     cull: vk::CullModeFlags,
     horario: bool,
+    relleno: u32,
     prof: ProfEstado,
     /// referencia del estarcido (frente, dorso)
     referencia: [u32; 2],
+    /// color constante de mezcla
+    color_mezcla: [f32; 4],
     /// sesgo de profundidad: constante, pendiente y límite
     sesgo: [f32; 3],
 }
@@ -1197,8 +1244,10 @@ impl Default for EstadoRender {
             tijera: None,
             cull: vk::CullModeFlags::NONE,
             horario: true,
+            relleno: 0,
             prof: ProfEstado::default(),
             referencia: [0, 0],
+            color_mezcla: [0.0; 4],
             sesgo: [0.0; 3],
         }
     }

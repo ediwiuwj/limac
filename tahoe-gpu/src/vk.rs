@@ -24,6 +24,8 @@ pub struct Gpu {
     pub extensions: Vec<String>,
     /// VK_EXT_subgroup_size_control activa
     pub subgrupo_fijo: bool,
+    /// fillModeNonSolid activo (MTLTriangleFillModeLines)
+    pub lineas: bool,
     /// VK_EXT_external_memory_host activada (MTLBuffer en memoria compartida sin copias).
     pub host_memory: Option<ash::ext::external_memory_host::Device>,
 }
@@ -123,7 +125,7 @@ impl Gpu {
         // SAFETY: familia y cola creadas arriba.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let host_memory = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
-        Ok(Gpu { _entry: entry, instance, phys, device, queue, queue_family, props, mem_props, extensions, host_memory, subgrupo_fijo: want_ssc })
+        Ok(Gpu { _entry: entry, instance, phys, device, queue, queue_family, props, mem_props, extensions, host_memory, subgrupo_fijo: want_ssc, lineas: tiene.fill_mode_non_solid != 0 })
     }
 
     pub fn name(&self) -> String {

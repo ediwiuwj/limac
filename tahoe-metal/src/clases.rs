@@ -316,7 +316,7 @@ extern "C-unwind" fn cola_set_bg_prio_off(this: Id, _cmd: Sel, p: u64, _off: u16
 }
 
 extern "C-unwind" fn cola_command_buffer(this: Id, _cmd: Sel) -> Id {
-    let cb = crear(&clases().cb, CommandBuffer { cola: retener(this), ordenes: Escritor::default(), retenidos: Vec::new(), al_acabar: Vec::new(), al_programar: Vec::new(), estado: 0, error: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), diccionario: std::ptr::null_mut(), senales: Vec::new(), esperas: Vec::new(), conjuntos: Vec::new() });
+    let cb = crear(&clases().cb, CommandBuffer { cola: retener(this), ordenes: Escritor::default(), retenidos: Vec::new(), escritos: Vec::new(), al_acabar: Vec::new(), al_programar: Vec::new(), estado: 0, error: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), diccionario: std::ptr::null_mut(), senales: Vec::new(), esperas: Vec::new(), conjuntos: Vec::new() });
     // command buffer autoliberado, como en Metal
     // SAFETY: objeto recién creado.
     unsafe { objc::m0(cb, "autorelease") }
@@ -705,6 +705,7 @@ pub struct CommandBuffer {
     cola: Id,
     ordenes: Escritor,
     retenidos: Vec<Id>,
+    escritos: Vec<Id>,
     al_acabar: Vec<*mut c_void>,
     al_programar: Vec<*mut c_void>,
     /// MTLCommandBufferStatus: 0 sin encolar, 1 encolado, 2 enviado, 3 programado, 4 terminado, 5 error
@@ -802,7 +803,19 @@ extern "C-unwind" fn cb_commit(this: Id, _cmd: Sel) {
     // las señales van aunque haya fallado (en Metal la GPU sigue con el resto)
     crate::memoria::senalar(&c.senales);
     match r {
-        Ok(()) => c.estado = 4,
+        Ok(()) => {
+            for obj in std::mem::take(&mut c.escritos) {
+                if let Some(b) = estado::<Buffer>(obj) {
+                    if let Some((orig, _)) = b.externo {
+                        if !orig.is_null() && b.len > 0 {
+                            // SAFETY: memoria externa viva mientras el buffer esté retenido en el command buffer.
+                            unsafe { std::ptr::copy_nonoverlapping(b.ptr, orig.cast::<u8>(), b.len) };
+                        }
+                    }
+                }
+            }
+            c.estado = 4;
+        }
         Err(er) => {
             registro(&format!("command buffer: {er}"));
             c.estado = 5;
@@ -847,11 +860,13 @@ pub struct Encoder {
     /// MTLCullMode y MTLWinding del encoder (van juntos al servidor en orden::CULL)
     pub(crate) cull: u32,
     pub(crate) sentido: u32,
+    /// último buffer enlazado en cada (etapa, índice) para setVertex/FragmentBufferOffset:atIndex:
+    pub(crate) buffers: [[u32; 32]; 2],
 }
 
 impl Encoder {
     pub(crate) fn nuevo(cb: Id) -> Encoder {
-        Encoder { cb: retener(cb), etiqueta: std::ptr::null_mut(), cull: 0, sentido: 0 }
+        Encoder { cb: retener(cb), etiqueta: std::ptr::null_mut(), cull: 0, sentido: 0, buffers: [[0; 32]; 2] }
     }
 }
 etiqueta_de!(Encoder);
@@ -884,6 +899,21 @@ pub(crate) fn retener_en_cb(enc: Id, obj: Id) {
     if let Some(e) = estado::<Encoder>(enc) {
         retener_cb_obj(e.cb, obj);
     }
+}
+
+pub(crate) fn marcar_escrito_en_cb(enc: Id, obj: Id) {
+    if obj.is_null() {
+        return;
+    }
+    if let Some(e) = estado::<Encoder>(enc) {
+        if let Some(c) = estado::<CommandBuffer>(e.cb) {
+            c.escritos.push(obj);
+        }
+    }
+}
+
+extern "C-unwind" fn cb_retenidas(_this: Id, _cmd: Sel) -> objc::Bool {
+    1
 }
 
 extern "C-unwind" fn cb_computo(this: Id, _cmd: Sel) -> Id {
@@ -1044,6 +1074,7 @@ pub fn registrar() {
         ("status", cb_estado as Imp, "Q@:"),
         ("error", cb_error as Imp, "@@:"),
         ("commandQueue", cb_cola as Imp, "@@:"),
+        ("retainedReferences", cb_retenidas as Imp, "c@:"),
         ("GPUStartTime", cb_tiempo as Imp, "d@:"),
         ("GPUEndTime", cb_tiempo as Imp, "d@:"),
         ("kernelStartTime", cb_tiempo as Imp, "d@:"),
@@ -1061,6 +1092,7 @@ pub fn registrar() {
         ("dispatchThreadgroups:threadsPerThreadgroup:", comp_grupos as Imp, "v@:{MTLSize=QQQ}{MTLSize=QQQ}"),
         ("dispatchThreads:threadsPerThreadgroup:", comp_hilos as Imp, "v@:{MTLSize=QQQ}{MTLSize=QQQ}"),
         ("endEncoding", enc_fin as Imp, "v@:"),
+        ("globalTraceObjectID", cero as Imp, "Q@:"),
         ("pushDebugGroup:", nada1 as Imp, "v@:@"),
         ("popDebugGroup", nada as Imp, "v@:"),
         ("insertDebugSignpost:", nada1 as Imp, "v@:@"),

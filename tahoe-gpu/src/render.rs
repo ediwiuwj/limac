@@ -164,6 +164,8 @@ pub struct DescRender<'a> {
     /// en el pipeline, así que hay uno por combinación
     pub cull: vk::CullModeFlags,
     pub horario: bool,
+    /// MTLTriangleFillMode: 1 líneas
+    pub relleno: u32,
     /// hay sesgo de profundidad (el valor es dinámico)
     pub sesgo: bool,
     /// muestras por píxel (rasterSampleCount; 1 sin MSAA)
@@ -240,6 +242,8 @@ pub struct Dibujo<'a> {
     pub tijera: Option<[i32; 4]>,
     /// referencia del estarcido (frente, dorso)
     pub referencia: [u32; 2],
+    /// color constante de mezcla (setBlendColorRed:green:blue:alpha:)
+    pub color_mezcla: [f32; 4],
     /// sesgo de profundidad: constante, pendiente y límite
     pub sesgo: [f32; 3],
     /// Desplazamientos de buffer del vertex y del fragment (variante con desplazamientos; si no, vacíos).
@@ -381,8 +385,9 @@ impl Motor {
             let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&va);
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(desc.topologia);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let lineas = desc.relleno == 1 && self.gpu.lineas;
             let rs = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
+                .polygon_mode(if lineas { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
                 .line_width(1.0)
                 .cull_mode(desc.cull)
                 // el viewport de altura negativa deja la Y como en Metal, así que el sentido es el mismo
@@ -444,6 +449,59 @@ impl Motor {
 
     /// Un pase de render con sus dibujos (un MTLRenderCommandEncoder entero), con espera.
     pub fn pase_render(&self, colores: &[ColorPase], prof: Option<&ProfPase>, dibujos: &[Dibujo]) -> Res<()> {
+        // Si algún dibujo lee un adjunto de color del propio pase como SAMPLED_IMAGE (p. ej. texture(0) con
+        // same0=true y fc_framebuffer_fetch=0), Vulkan prohíbe leerlo en el mismo pase sin cerrarlo antes:
+        // en llvmpipe los tiles del dibujo previo no se vuelcan a la imagen hasta vkCmdEndRenderPass.
+        // Partimos en sub-pases (STORE → barrera → LOAD) justo antes de cada dibujo que lea un color activo.
+        if !colores.is_empty() && !dibujos.is_empty() {
+            let lee_color_como_tex = |dib: &Dibujo| {
+                dib.recursos[1].values().any(|r| match r {
+                    Enlazado::Textura(t) => colores.iter().any(|c| c.textura.image == t.image),
+                    _ => false,
+                })
+            };
+            let hay_limpiar = colores.iter().any(|c| matches!(c.carga, Carga::Limpiar(_)));
+            let mut cortes: Vec<usize> = Vec::new();
+            for (k, dib) in dibujos.iter().enumerate() {
+                if lee_color_como_tex(dib) && (k > 0 || hay_limpiar) {
+                    cortes.push(k);
+                }
+            }
+            if !cortes.is_empty() {
+                let mut tramos: Vec<&[Dibujo]> = Vec::new();
+                let mut inicio = 0;
+                for c in cortes {
+                    tramos.push(&dibujos[inicio..c]);
+                    inicio = c;
+                }
+                tramos.push(&dibujos[inicio..]);
+                let n = tramos.len();
+                for (i, tramo) in tramos.into_iter().enumerate() {
+                    let cs: Vec<ColorPase> = colores
+                        .iter()
+                        .map(|c| ColorPase {
+                            textura: c.textura,
+                            nivel: c.nivel,
+                            capa: c.capa,
+                            carga: if i == 0 { c.carga } else { Carga::Cargar },
+                            guardar: if i + 1 < n { true } else { c.guardar },
+                            resolver: if i + 1 < n { None } else { c.resolver },
+                        })
+                        .collect();
+                    let pp = prof.map(|p| ProfPase {
+                        textura: p.textura,
+                        nivel: p.nivel,
+                        capa: p.capa,
+                        cargas: if i == 0 { p.cargas } else { [vk::AttachmentLoadOp::LOAD; 2] },
+                        guardar: if i + 1 < n { [true, true] } else { p.guardar },
+                        limpiar_prof: p.limpiar_prof,
+                        limpiar_estarcido: p.limpiar_estarcido,
+                    });
+                    self.pase_render(&cs, pp.as_ref(), tramo)?;
+                }
+                return Ok(());
+            }
+        }
         let d = &self.gpu.device;
         // el tamaño, del primer color o de la profundidad (un pase solo de profundidad, como un mapa de sombras)
         let (t0, nivel0) = match (colores.first(), prof) {
@@ -527,7 +585,7 @@ impl Motor {
                             match dib.recursos[k].get(&crate::motor::clave(b, i)) {
                                 Some(Enlazado::Buffer(buf)) => binfos.push((b, i, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).range(vk::WHOLE_SIZE))),
                                 Some(Enlazado::BufferDesde(buf, off)) => binfos.push((b, i, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(*off).range(vk::WHOLE_SIZE))),
-                                Some(Enlazado::Textura(t)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(t.vista).image_layout(vk::ImageLayout::GENERAL))),
+                                Some(Enlazado::Textura(t)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(if ty == vk::DescriptorType::STORAGE_IMAGE { t.vista } else { t.vista_muestreo }).image_layout(vk::ImageLayout::GENERAL))),
                                 Some(Enlazado::Sampler(s)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().sampler(*s))),
                                 Some(Enlazado::Destino(c)) if (*c as usize) < colores.len() => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(vistas[*c as usize]).image_layout(vk::ImageLayout::GENERAL))),
                                 Some(Enlazado::Destino(_)) | None => {
@@ -582,6 +640,7 @@ impl Motor {
                     d.cmd_set_scissor(cb, 0, &[vk::Rect2D { offset: vk::Offset2D { x: t[0].max(0), y: t[1].max(0) }, extent: vk::Extent2D { width: t[2].max(0) as u32, height: t[3].max(0) as u32 } }]);
                     d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT, dib.referencia[0]);
                     d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::BACK, dib.referencia[1]);
+                    d.cmd_set_blend_constants(cb, &dib.color_mezcla);
                     d.cmd_set_depth_bias(cb, dib.sesgo[0], dib.sesgo[2], dib.sesgo[1]);
                     for &(b, buf, off) in &dib.vertices {
                         d.cmd_bind_vertex_buffers(cb, b, &[buf.buf], &[off]);
