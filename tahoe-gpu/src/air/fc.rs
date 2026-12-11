@@ -64,6 +64,87 @@ pub struct Especializacion {
     pub definidas: Vec<usize>,
 }
 
+fn bits_tipo_air(ty: &str) -> Option<u32> {
+    let base = if let Some(rest) = ty.strip_prefix('v') {
+        rest.trim_start_matches(|c: char| c.is_ascii_digit())
+    } else {
+        ty
+    };
+    match base {
+        "bf16" => Some(interp::BF16),
+        "f16" => Some(16),
+        "f32" => Some(32),
+        "f64" => Some(64),
+        s if s.starts_with('i') => s[1..].parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn mask_bits(bits: u32) -> u64 {
+    if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }
+}
+
+fn sext_bits(bits: u32, v: u64) -> i64 {
+    if bits == 0 || bits >= 64 {
+        return v as i64;
+    }
+    let s = 64 - bits;
+    ((v << s) as i64) >> s
+}
+
+/// Evalúa `air.convert.<a_kind>.<a_ty>.<de_kind>.<de_ty>` (escalar o vector) en constructores de function constants.
+fn convertir_air_val(a_kind: &str, to_bits: u32, de_kind: &str, v: &V) -> Option<V> {
+    match v {
+        V::Undef => Some(V::Undef),
+        V::Vec(es) => Some(V::Vec(es.iter().map(|e| convertir_air_val(a_kind, to_bits, de_kind, e)).collect::<Option<Vec<_>>>()?)),
+        V::Int(from_bits, raw) => {
+            let m = *raw & mask_bits(*from_bits);
+            match a_kind {
+                "f" => {
+                    let f = if de_kind == "s" { sext_bits(*from_bits, m) as f64 } else { m as f64 };
+                    let r = match to_bits {
+                        16 => interp::f16_a_f32(interp::f32_a_f16(f as f32)) as f64,
+                        interp::BF16 => interp::bf16_a_f32(interp::f32_a_bf16(f as f32)) as f64,
+                        32 => f as f32 as f64,
+                        _ => f,
+                    };
+                    Some(V::Real(to_bits, r))
+                }
+                "u" | "s" => {
+                    let res = if de_kind == "s" { sext_bits(*from_bits, m) as u64 } else { m };
+                    Some(V::Int(to_bits, res & mask_bits(to_bits)))
+                }
+                _ => None,
+            }
+        }
+        V::Real(_, x) => match a_kind {
+            "f" => {
+                let r = match to_bits {
+                    16 => interp::f16_a_f32(interp::f32_a_f16(*x as f32)) as f64,
+                    interp::BF16 => interp::bf16_a_f32(interp::f32_a_bf16(*x as f32)) as f64,
+                    32 => *x as f32 as f64,
+                    _ => *x,
+                };
+                Some(V::Real(to_bits, r))
+            }
+            "u" => Some(V::Int(to_bits, (*x as u64) & mask_bits(to_bits))),
+            "s" => Some(V::Int(to_bits, (*x as i64 as u64) & mask_bits(to_bits))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn convertir_air(nombre: &str, args: &[V]) -> Option<V> {
+    let resto = nombre.strip_prefix("air.convert.")?;
+    let p: Vec<&str> = resto.split('.').collect();
+    if p.len() < 4 {
+        return None;
+    }
+    let to_bits = bits_tipo_air(p[1])?;
+    convertir_air_val(p[0], to_bits, p[2], args.first()?)
+}
+
 /// Especializa con `valores` (índice de la function constant → valor). Las que no se den quedan sin definir
 /// (air.is_function_constant_defined da falso).
 pub fn especializar(m: &Module, valores: &HashMap<u32, V>) -> Res<Especializacion> {
@@ -114,6 +195,7 @@ pub fn especializar(m: &Module, valores: &HashMap<u32, V>) -> Res<Especializacio
                 V::Undef => Some(Some(V::Int(8, 0))),
                 _ => None,
             },
+            n if n.starts_with("air.convert.") => convertir_air(n, args).map(Some),
             n if n.starts_with("llvm.lifetime") || n.starts_with("llvm.dbg") => Some(None),
             _ => None,
         }
@@ -123,4 +205,21 @@ pub fn especializar(m: &Module, valores: &HashMap<u32, V>) -> Res<Especializacio
         interp::ejecutar(m, f, &[], &mut mem, &mut externas, &mut pasos).map_err(|e| format!("constructor {}: {e}", m.functions[f].name))?;
     }
     Ok(Especializacion { memoria: mem, definidas })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convertir_air_entero_y_real() {
+        assert_eq!(convertir_air("air.convert.f.f32.u.i1", &[V::Int(1, 1)]), Some(V::Real(32, 1.0)));
+        assert_eq!(convertir_air("air.convert.f.f32.u.i1", &[V::Int(1, 0)]), Some(V::Real(32, 0.0)));
+        assert_eq!(convertir_air("air.convert.f.f32.s.i8", &[V::Int(8, 0xff)]), Some(V::Real(32, -1.0)));
+        assert_eq!(convertir_air("air.convert.u.i32.f.f32", &[V::Real(32, 7.9)]), Some(V::Int(32, 7)));
+        assert_eq!(
+            convertir_air("air.convert.f.v2f32.u.v2i8", &[V::Vec(vec![V::Int(8, 2), V::Int(8, 5)])]),
+            Some(V::Vec(vec![V::Real(32, 2.0), V::Real(32, 5.0)]))
+        );
+    }
 }
