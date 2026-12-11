@@ -30,10 +30,10 @@ pub fn inline_todo(m: &Module, fi: usize) -> Res<Function> {
     }
 }
 
-/// Cambia la primera llamada indirecta (`call %fp(...)`, de una tabla de funciones visibles) por una llamada a cada
-/// función de `Module::visibles` con su tipo y un `select` del resultado según cuál sea `%fp` (comparado con la
-/// dirección de cada una; si no es ninguna, `undef`). Solo vale para funciones sin efectos: se llaman todas.
-/// Devuelve si cambió algo.
+/// Cambia la primera llamada indirecta (`call %fp(...)`, de una tabla de funciones visibles) por llamadas directas a
+/// las funciones de `Module::visibles` con su tipo. Si todas son puras y hay resultado, se llaman todas y se elige con
+/// `select`; si alguna escribe memoria, llama a otras o es `void`, se ramifica con `CondBr` para ejecutar solo la que
+/// coincida con `%fp`. Devuelve si cambió algo.
 fn desvirtualizar(m: &Module, f: &mut Function) -> Res<bool> {
     let pos = f.blocks.iter().enumerate().find_map(|(b, blk)| {
         blk.insts.iter().position(|i| matches!(&i.inst, Inst::Call { callee, .. } if matches!(f.values.get(*callee).map(|v| &v.kind), Some(ValueKind::Inst(..) | ValueKind::Arg(_))))).map(|k| (b, k))
@@ -45,10 +45,9 @@ fn desvirtualizar(m: &Module, f: &mut Function) -> Res<bool> {
     if cand.is_empty() {
         return Err("llamada indirecta sin funciones visibles de su tipo (linkedFunctions del pipeline)".into());
     }
-    let Some(val) = llamada.val else { return Err("llamada indirecta sin resultado (una función con efectos)".into()) };
-    for &c in &cand {
+    let hay_efectos = llamada.val.is_none() || cand.iter().any(|&c| {
         let cf = &m.functions[c];
-        let efectos = cf.blocks.iter().flat_map(|bb| &bb.insts).any(|i| match &i.inst {
+        cf.blocks.iter().flat_map(|bb| &bb.insts).any(|i| match &i.inst {
             Inst::Store { .. } | Inst::AtomicRmw { .. } | Inst::CmpXchg { .. } => true,
             Inst::Call { callee, .. } => match cf.values.get(*callee).map(|v| &v.kind) {
                 Some(ValueKind::Function(g)) => {
@@ -58,34 +57,91 @@ fn desvirtualizar(m: &Module, f: &mut Function) -> Res<bool> {
                 _ => true,
             },
             _ => false,
-        });
-        if efectos {
-            return Err(format!("llamada indirecta a {}, que escribe en memoria o llama a otras: sin soporte", cf.name));
-        }
-    }
+        })
+    });
     let t_bool = m.types.iter().position(|t| *t == Type::Int(1)).ok_or("sin tipo i1 para la llamada indirecta")?;
     let ret = llamada.ty;
     let nuevo = |f: &mut Function, ty: TypeId, kind: ValueKind| -> ValueId {
         f.values.push(Value { ty, kind });
         f.values.len() - 1
     };
-    let undef = nuevo(f, ret, ValueKind::Const(Const::Undef));
-    let mut ins = Vec::new();
-    let mut acum = undef;
+    if !hay_efectos {
+        let val = llamada.val.unwrap();
+        let undef = nuevo(f, ret, ValueKind::Const(Const::Undef));
+        let mut ins = Vec::new();
+        let mut acum = undef;
+        for (j, &c) in cand.iter().enumerate() {
+            let fv = m.values.iter().position(|v| matches!(v.kind, ValueKind::Function(x) if x == c)).ok_or("función visible sin valor")?;
+            let r = nuevo(f, ret, ValueKind::Const(Const::Undef));
+            ins.push(Instr { inst: Inst::Call { fnty, callee: fv, args: args.clone() }, ty: ret, val: Some(r) });
+            let es = nuevo(f, t_bool, ValueKind::Const(Const::Undef));
+            ins.push(Instr { inst: Inst::Cmp { pred: 32, a: callee, b: fv }, ty: t_bool, val: Some(es) });
+            let s = if j + 1 == cand.len() { val } else { nuevo(f, ret, ValueKind::Const(Const::Undef)) };
+            ins.push(Instr { inst: Inst::Select { c: es, t: r, f: acum }, ty: ret, val: Some(s) });
+            acum = s;
+        }
+        f.blocks[b].insts.splice(k..=k, ins);
+        for (p, i) in f.blocks[b].insts.iter().enumerate() {
+            if let Some(v) = i.val {
+                f.values[v].kind = ValueKind::Inst(b, p);
+            }
+        }
+        return Ok(true);
+    }
+    // Con efectos o void: partir el bloque b y encadenar pruebas condicionales (solo se ejecuta la rama que coincide)
+    let resto: Vec<Instr> = f.blocks[b].insts.split_off(k + 1);
+    f.blocks[b].insts.pop(); // quitar la llamada indirecta
+    let cont = f.blocks.len();
+    f.blocks.push(BasicBlock { insts: resto });
+    for s in sucesores(&f.blocks[cont]) {
+        for ins in &mut f.blocks[s].insts {
+            if let Inst::Phi { incoming } = &mut ins.inst {
+                for (_, pb) in incoming.iter_mut() {
+                    if *pb == b {
+                        *pb = cont;
+                    }
+                }
+            }
+        }
+    }
+    let mut incoming: Vec<(ValueId, usize)> = Vec::new();
+    let mut cur_prueba = b;
     for (j, &c) in cand.iter().enumerate() {
         let fv = m.values.iter().position(|v| matches!(v.kind, ValueKind::Function(x) if x == c)).ok_or("función visible sin valor")?;
-        let r = nuevo(f, ret, ValueKind::Const(Const::Undef));
-        ins.push(Instr { inst: Inst::Call { fnty, callee: fv, args: args.clone() }, ty: ret, val: Some(r) });
+        let rama = f.blocks.len();
+        f.blocks.push(BasicBlock::default());
+        let sig_prueba = if j + 1 < cand.len() {
+            let p = f.blocks.len();
+            f.blocks.push(BasicBlock::default());
+            p
+        } else {
+            cont
+        };
         let es = nuevo(f, t_bool, ValueKind::Const(Const::Undef));
-        ins.push(Instr { inst: Inst::Cmp { pred: 32, a: callee, b: fv }, ty: t_bool, val: Some(es) });
-        let s = if j + 1 == cand.len() { val } else { nuevo(f, ret, ValueKind::Const(Const::Undef)) };
-        ins.push(Instr { inst: Inst::Select { c: es, t: r, f: acum }, ty: ret, val: Some(s) });
-        acum = s;
+        f.blocks[cur_prueba].insts.push(Instr { inst: Inst::Cmp { pred: 32, a: callee, b: fv }, ty: t_bool, val: Some(es) });
+        f.blocks[cur_prueba].insts.push(Instr { inst: Inst::CondBr { c: es, t: rama, f: sig_prueba }, ty: ret, val: None });
+        if llamada.val.is_some() {
+            let r = nuevo(f, ret, ValueKind::Const(Const::Undef));
+            f.blocks[rama].insts.push(Instr { inst: Inst::Call { fnty, callee: fv, args: args.clone() }, ty: ret, val: Some(r) });
+            incoming.push((r, rama));
+        } else {
+            f.blocks[rama].insts.push(Instr { inst: Inst::Call { fnty, callee: fv, args: args.clone() }, ty: ret, val: None });
+        }
+        f.blocks[rama].insts.push(Instr { inst: Inst::Br(cont), ty: ret, val: None });
+        if j + 1 == cand.len() && llamada.val.is_some() {
+            let undef = nuevo(f, ret, ValueKind::Const(Const::Undef));
+            incoming.push((undef, cur_prueba));
+        }
+        cur_prueba = sig_prueba;
     }
-    f.blocks[b].insts.splice(k..=k, ins);
-    for (p, i) in f.blocks[b].insts.iter().enumerate() {
-        if let Some(v) = i.val {
-            f.values[v].kind = ValueKind::Inst(b, p);
+    if let Some(val) = llamada.val {
+        f.blocks[cont].insts.insert(0, Instr { inst: Inst::Phi { incoming }, ty: ret, val: Some(val) });
+    }
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for (p, i) in blk.insts.iter().enumerate() {
+            if let Some(v) = i.val {
+                f.values[v].kind = ValueKind::Inst(bi, p);
+            }
         }
     }
     Ok(true)

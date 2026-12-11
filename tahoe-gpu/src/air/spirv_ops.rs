@@ -312,10 +312,10 @@ impl Tr<'_> {
                     if i & VIRTUAL == 0 {
                         return self.cargar_indirecto(*i, *o, *o).map(Some);
                     }
-                    // argument buffer anidado: un campo (desplazamiento fijo) del buffer al que apunta otro
+                    // argument buffer anidado: campo fijo o arreglo con índice dinámico del buffer al que apunta otro
                     if i & ELEMENTO == 0 {
-                        if let Some(c) = self.campo_anidado(*i, *o) {
-                            return self.cargar_indirecto(*i, Off::C(c), *o).map(Some);
+                        if let Some(rel) = self.campo_anidado(*i, *o) {
+                            return self.cargar_indirecto(*i, rel, *o).map(Some);
                         }
                     }
                 }
@@ -407,7 +407,14 @@ impl Tr<'_> {
                         let s = self.cu(stride as u32);
                         let d = self.b.i_mul(self.t_u32, None, x, s).unwrap();
                         let base = self.off_id(o);
-                        o = Off::Id(self.b.i_add(self.t_u32, None, base, d).unwrap());
+                        let r = self.b.i_add(self.t_u32, None, base, d).unwrap();
+                        if let Off::Id(id) = o {
+                            let (raiz, _) = self.sumas.get(&id).copied().unwrap_or((id, Some(0)));
+                            if self.bases_virtuales.contains_key(&raiz) {
+                                self.sumas.insert(r, (raiz, None));
+                            }
+                        }
+                        o = Off::Id(r);
                     }
                 }
             }
@@ -1398,11 +1405,46 @@ impl Tr<'_> {
     /// sabe por cómo se usa (primer argumento de una función de texturas: textura; segundo: sampler; si no, puntero a
     /// un buffer). El shader no lo lee de la memoria salvo el desplazamiento de un buffer: el servidor enlaza lo que
     /// diga el buffer en el binding del recurso (ver `Indirecto`).
-    /// El desplazamiento `o` dentro del recurso virtual `buf`, si es el leído de su argument buffer más una constante.
-    fn campo_anidado(&self, buf: u32, o: Off) -> Option<i64> {
+    /// El desplazamiento `o` dentro del recurso virtual `buf`, relativo a la base leída de su argument buffer
+    /// (constante si solo hubo sumas fijas, o `Off::Id(w - raiz)` si hubo índice dinámico).
+    fn campo_anidado(&mut self, buf: u32, o: Off) -> Option<Off> {
         let Off::Id(w) = o else { return None };
-        let (raiz, c) = self.sumas.get(&w).copied().unwrap_or((w, 0));
-        (self.bases_virtuales.get(&raiz) == Some(&buf)).then_some(c)
+        let (raiz, c) = self.sumas.get(&w).copied().unwrap_or((w, Some(0)));
+        if self.bases_virtuales.get(&raiz) != Some(&buf) {
+            return None;
+        }
+        Some(match c {
+            Some(c) => Off::C(c),
+            None => Off::Id(self.b.i_sub(self.t_u32, None, w, raiz).unwrap()),
+        })
+    }
+
+    /// Campos del argument buffer `buf` (raíz o anidado en cualquier profundidad).
+    fn campos_de_ab(&self, buf: u32) -> Vec<crate::air::CampoArgumento> {
+        if buf & VIRTUAL == 0 {
+            return crate::air::campos_argumentos(self.m, self.ent, buf).map(|x| x.2).unwrap_or_default();
+        }
+        let mut pasos = Vec::new();
+        let mut cur = buf;
+        while cur & VIRTUAL != 0 {
+            let Some(&(padre, off, _, _)) = self.indirectos.get((cur & !VIRTUAL) as usize) else {
+                return Vec::new();
+            };
+            pasos.push(off);
+            cur = padre;
+        }
+        pasos.reverse();
+        let mut ruta = Vec::new();
+        for off in pasos {
+            let Some((_, _, campos)) = crate::air::campos_argumentos_ruta(self.m, self.ent, cur, &ruta) else {
+                return Vec::new();
+            };
+            let Some(c) = campos.iter().find(|f| f.clase == 3 && f.desplazamiento == off) else {
+                return Vec::new();
+            };
+            ruta.push(c.id);
+        }
+        crate::air::campos_argumentos_ruta(self.m, self.ent, cur, &ruta).map(|x| x.2).unwrap_or_default()
     }
 
     /// `o` es el desplazamiento del recurso en el argument buffer `buf`; `mem`, dónde está en la memoria enlazada (el
@@ -1432,7 +1474,7 @@ impl Tr<'_> {
             Off::C(c) => (u32::try_from(c).map_err(|_| "desplazamiento negativo en un argument buffer")?, 1, None),
             Off::Id(w) => {
                 let quiere = [1, 2, 3][clase as usize];
-                let campos = crate::air::campos_argumentos(self.m, self.ent, buf).map(|x| x.2).unwrap_or_default();
+                let campos = self.campos_de_ab(buf);
                 let mut cand = campos.iter().filter(|f| f.cuenta > 1 && f.clase == quiere);
                 let (Some(f), None) = (cand.next(), cand.next()) else {
                     return Err(format!("recurso del argument buffer {buf} con índice dinámico: no se sabe de qué arreglo es"));
@@ -1442,7 +1484,7 @@ impl Tr<'_> {
                 let rel = self.b.i_sub(self.t_u32, None, w, ci).unwrap();
                 let tres = self.cu(3);
                 let e = self.b.shift_right_logical(self.t_u32, None, rel, tres).unwrap();
-                (inicio, cuenta, Some((e, w)))
+                (inicio, cuenta, Some(e))
             }
         };
         let k = match self.indirectos.iter().position(|x| *x == (buf, c, clase, cuenta)) {
@@ -1454,7 +1496,7 @@ impl Tr<'_> {
         } as u32;
         let idx = match elemento {
             None => VIRTUAL | k,
-            Some((e, _)) => {
+            Some(e) => {
                 self.elementos.push((VIRTUAL | k, e));
                 VIRTUAL | ELEMENTO | (self.elementos.len() - 1) as u32
             }
@@ -1464,11 +1506,7 @@ impl Tr<'_> {
             1 => TV::Smp(Smp::Arg(idx)),
             _ => {
                 // el desplazamiento del buffer va en los 32 bits bajos de lo que hay en el argument buffer
-                let o = match elemento {
-                    Some((_, w)) => Off::Id(w),
-                    None => mem,
-                };
-                let (p, _) = self.palabra(Base::Buf(buf), o)?;
+                let (p, _) = self.palabra(Base::Buf(buf), mem)?;
                 let w = self.b.load(self.t_u32, None, p, None, []).unwrap();
                 if elemento.is_none() {
                     self.bases_virtuales.insert(w, idx);
