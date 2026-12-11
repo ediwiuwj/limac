@@ -313,6 +313,8 @@ fn memoria(d: Id) -> i32 {
             println!("newHeapWithDescriptor: nil");
             return 3;
         }
+        let prot: u64 = objc::m0(heap, "protectionOptions");
+        ver(prot == 0, &format!("heap.protectionOptions = {prot}"));
         let usado = |h: Id| -> u64 { objc::m0(h, "usedSize") };
         let b1: Id = objc::m2(heap, "newBufferWithLength:options:", 1000u64, 0u64);
         let b2: Id = objc::m2(heap, "newBufferWithLength:options:", 1000u64, 0u64);

@@ -533,6 +533,9 @@ extern "C-unwind" fn heap_purgeable(this: Id, _cmd: Sel, state: u64) -> u64 {
     }
     prev
 }
+extern "C-unwind" fn heap_protection_options(_this: Id, _cmd: Sel) -> u64 {
+    0
+}
 
 // ------------------------------------------------------------------ biblioteca y funciones
 
@@ -1161,6 +1164,7 @@ pub fn registrar() {
         ("cpuCacheMode", heap_cache as Imp, "Q@:"),
         ("hazardTrackingMode", heap_hazard as Imp, "Q@:"),
         ("resourceOptions", heap_opciones as Imp, "Q@:"),
+        ("protectionOptions", heap_protection_options as Imp, "Q@:"),
         ("type", heap_tipo as Imp, "Q@:"),
         ("setPurgeableState:", heap_purgeable as Imp, "Q@:Q"),
     ];
