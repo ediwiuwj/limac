@@ -18,7 +18,7 @@ use crate::formatos;
 use crate::metallib;
 use crate::motor::{Buffer, Enlazado, Motor, PipelineComputo, Textura};
 use crate::protocolo::{self, clase, orden, tipo, Escritor, Info, Lector};
-use crate::render::{Atributo, Carga, ColorPase, DescRender, Dibujo, EnlaceVertices, Mezcla, PipelineRender};
+use crate::render::{Atributo, Carga, ColorPase, DescRender, Dibujo, EnlaceVertices, Mezcla, PipelineRender, ProfEstado, ProfPase};
 use crate::vk::Res;
 
 pub fn servir(a: Vec<String>) -> Res<()> {
@@ -103,10 +103,12 @@ struct Render {
     atributos: Vec<Atributo>,
     enlaces_vertices: Vec<EnlaceVertices>,
     colores: Vec<(vk::Format, Mezcla)>,
-    por_topologia: HashMap<i32, PipelineRender>,
+    /// formato del adjunto de profundidad/estarcido (UNDEFINED: sin él)
+    formato_prof: vk::Format,
+    por_topologia: HashMap<Variante, PipelineRender>,
     /// las dos etapas con desplazamientos de buffer sin alinear (None si no se pudieron traducir)
     desplazada: Option<(spirv::Traduccion, Option<spirv::Traduccion>)>,
-    por_topologia_d: HashMap<i32, PipelineRender>,
+    por_topologia_d: HashMap<Variante, PipelineRender>,
 }
 
 struct Cliente {
@@ -433,7 +435,7 @@ impl Cliente {
                         },
                     ));
                 }
-                let (_prof, _topo) = (l.u32()?, l.u32()?);
+                let (fmt_prof, _topo) = (l.u32()?, l.u32()?);
                 // funciones enlazadas (linkedFunctions) del vertex y del fragment; los clientes viejos no las mandan
                 let mut enlazadas: [Vec<(u32, String)>; 2] = Default::default();
                 let mut nombres_visibles: [Vec<String>; 2] = Default::default();
@@ -488,7 +490,15 @@ impl Cliente {
                 }
                 let desplazada = variantes.pop().and_then(|x| x.ok());
                 let (v, f) = variantes.pop().unwrap()?;
-                self.renders.insert(id, Render { nombre: format!("{fv} + {ff}"), v, f, atributos, enlaces_vertices, colores, por_topologia: HashMap::new(), desplazada, por_topologia_d: HashMap::new() });
+                // formato de estarcido (después de las funciones enlazadas; los clientes viejos no lo mandan). Con los dos, el
+                // de profundidad (en Metal suelen ser la misma textura, Depth32Float_Stencil8 o Depth24Unorm_Stencil8)
+                let fmt_est = l.u32().unwrap_or(0);
+                let fmt = if fmt_prof != 0 { fmt_prof } else { fmt_est };
+                let formato_prof = if fmt == 0 { vk::Format::UNDEFINED } else { formatos::pixel(fmt).map(|x| x.0).ok_or_else(|| io(format!("formato de profundidad {fmt} sin soporte")))? };
+                self.renders.insert(
+                    id,
+                    Render { nombre: format!("{fv} + {ff}"), v, f, atributos, enlaces_vertices, colores, formato_prof, por_topologia: HashMap::new(), desplazada, por_topologia_d: HashMap::new() },
+                );
             }
             otro => return Err(io(format!("mensaje {otro} desconocido"))),
         }
@@ -580,6 +590,8 @@ impl Cliente {
         let mut enl: [Enlaces; 3] = Default::default();
         let mut pipeline: Option<u32> = None;
         let mut pase: Option<Vec<(u32, u32, u32, Carga, bool)>> = None;
+        // orden::PROF_PASE del pase en curso
+        let mut prof_pase: Option<[u32; 12]> = None;
         let mut dibujos: Vec<DibujoDesc> = Vec::new();
         let mut est = EstadoRender::default();
         let r = (|| -> Res<()> {
@@ -706,11 +718,32 @@ impl Cliente {
                             c.push((t, nivel, capa, carga, guardar != 0));
                         }
                         pase = Some(c);
+                        prof_pase = None;
                         dibujos.clear();
                         enl = Default::default();
                         est = EstadoRender::default();
                     }
                     orden::PIPELINE_RENDER => est.pipeline = Some(l.u32().map_err(e)?),
+                    orden::PROF_PASE => {
+                        let mut v = [0u32; 12];
+                        for x in v.iter_mut() {
+                            *x = l.u32().map_err(e)?;
+                        }
+                        prof_pase = Some(v);
+                    }
+                    orden::PROF_ESTADO => {
+                        let mut v = [0u32; 16];
+                        for x in v.iter_mut() {
+                            *x = l.u32().map_err(e)?;
+                        }
+                        est.prof = ProfEstado::de_palabras(&v);
+                    }
+                    orden::REFERENCIA => est.referencia = [l.u32().map_err(e)?, l.u32().map_err(e)?],
+                    orden::SESGO => {
+                        for x in est.sesgo.iter_mut() {
+                            *x = f32::from_bits(l.u32().map_err(e)?);
+                        }
+                    }
                     orden::VIEWPORT => {
                         for x in est.viewport.iter_mut() {
                             *x = f32::from_bits(l.u32().map_err(e)?);
@@ -746,7 +779,7 @@ impl Cliente {
                     }
                     orden::FIN_PASE => {
                         let colores = pase.take().ok_or("fin de pase sin pase")?;
-                        self.pase(&m, &colores, &dibujos, &temporales)?;
+                        self.pase(&m, &colores, prof_pase.take(), &dibujos, &temporales)?;
                         dibujos.clear();
                         enl = Default::default();
                     }
@@ -897,7 +930,7 @@ impl Cliente {
     }
 
     /// Un pase de render: pipelines por topología, IOSurfaces al día, dibujos y vuelta de los attachments a sus IOSurfaces.
-    fn pase(&mut self, m: &Motor, colores: &[(u32, u32, u32, Carga, bool)], dibujos: &[DibujoDesc], temporales: &[Buffer]) -> Res<()> {
+    fn pase(&mut self, m: &Motor, colores: &[(u32, u32, u32, Carga, bool)], prof: Option<[u32; 12]>, dibujos: &[DibujoDesc], temporales: &[Buffer]) -> Res<()> {
         // pipelines (fase mutable); la variante con desplazamientos si algún buffer está sin alinear
         let alin = m.alineacion_buffer();
         let mut desplazar = Vec::with_capacity(dibujos.len());
@@ -913,9 +946,22 @@ impl Cliente {
             } else {
                 (&r.v, r.f.as_ref(), &mut r.por_topologia)
             };
-            if !cache.contains_key(&topo.as_raw()) {
-                let p = m.pipeline_render(&DescRender { vertex: v, fragment: f, atributos: r.atributos.clone(), enlaces_vertices: r.enlaces_vertices.clone(), colores: r.colores.clone(), topologia: topo })?;
-                cache.insert(topo.as_raw(), p);
+            let clave = Variante::de(d);
+            if !cache.contains_key(&clave) {
+                let p = m.pipeline_render(&DescRender {
+                    vertex: v,
+                    fragment: f,
+                    atributos: r.atributos.clone(),
+                    enlaces_vertices: r.enlaces_vertices.clone(),
+                    colores: r.colores.clone(),
+                    topologia: topo,
+                    formato_prof: r.formato_prof,
+                    prof: d.est.prof,
+                    cull: d.est.cull,
+                    horario: d.est.horario,
+                    sesgo: d.est.sesgo != [0.0; 3],
+                })?;
+                cache.insert(clave, p);
             }
         }
         // IOSurfaces → imágenes (attachments que se cargan y texturas que se leen)
@@ -948,14 +994,42 @@ impl Cliente {
                 Ok(ColorPase { textura: &self.texturas.get(t).ok_or_else(|| format!("textura {t} desconocida"))?.t, nivel: *nivel, capa: *capa, carga: *carga, guardar: *guardar })
             })
             .collect::<Res<_>>()?;
-        let (w, h) = cps.first().map(|c| ((c.textura.ancho >> c.nivel).max(1), (c.textura.alto >> c.nivel).max(1))).unwrap_or((1, 1));
+        // profundidad y estarcido: la textura de profundidad o, si no hay, la de estarcido (Vulkan no admite las dos por
+        // separado en un subpase; en Metal suelen ser la misma)
+        let carga_vk = |c: u32| match c {
+            2 => vk::AttachmentLoadOp::CLEAR,
+            1 => vk::AttachmentLoadOp::LOAD,
+            _ => vk::AttachmentLoadOp::DONT_CARE,
+        };
+        let pp = match prof {
+            Some(v) if v[0] != 0 || v[6] != 0 => {
+                if v[0] != 0 && v[6] != 0 && v[0] != v[6] {
+                    eprintln!("tahoe-gpu: profundidad (textura {}) y estarcido (textura {}) en texturas distintas: se usa la de profundidad", v[0], v[6]);
+                }
+                let (t, nivel, capa) = if v[0] != 0 { (v[0], v[1], v[2]) } else { (v[6], v[7], v[8]) };
+                let tx = self.texturas.get(&t).ok_or_else(|| format!("textura de profundidad {t} desconocida"))?;
+                if v[3] == 1 || v[9] == 1 {
+                    Self::sincronizar(m, tx, true)?;
+                }
+                // sin la textura de una de las dos partes, esa parte da igual
+                let cargas = [if v[0] != 0 { carga_vk(v[3]) } else { vk::AttachmentLoadOp::DONT_CARE }, if v[6] != 0 || v[0] == v[6] { carga_vk(if v[6] != 0 { v[9] } else { v[3] }) } else { vk::AttachmentLoadOp::DONT_CARE }];
+                let guardar = [v[0] != 0 && v[4] != 0, (v[6] != 0 && v[10] != 0) || (v[6] == 0 && v[4] != 0)];
+                Some((t, ProfPase { textura: &tx.t, nivel, capa, cargas, guardar, limpiar_prof: f32::from_bits(v[5]), limpiar_estarcido: v[11] }))
+            }
+            _ => None,
+        };
+        let (w, h) = cps
+            .first()
+            .map(|c| (c.textura, c.nivel))
+            .or(pp.as_ref().map(|(_, p)| (p.textura, p.nivel)))
+            .map(|(t, n)| ((t.ancho >> n).max(1), (t.alto >> n).max(1)))
+            .unwrap_or((1, 1));
         let mut ds = Vec::new();
         for (d, &des) in dibujos.iter().zip(&desplazar) {
             let r = &self.renders[&d.est.pipeline.unwrap()];
-            let topo = formatos::topologia(d.prim).as_raw();
             let (v, f, p) = match (&r.desplazada, des) {
-                (Some((v, f)), true) => (v, f.as_ref(), &r.por_topologia_d[&topo]),
-                _ => (&r.v, r.f.as_ref(), &r.por_topologia[&topo]),
+                (Some((v, f)), true) => (v, f.as_ref(), &r.por_topologia_d[&Variante::de(d)]),
+                _ => (&r.v, r.f.as_ref(), &r.por_topologia[&Variante::de(d)]),
             };
             let rv = self.recursos(v, &d.enl[0], temporales, m, des)?;
             let rf = match f {
@@ -988,8 +1062,8 @@ impl Cliente {
                 base_vertice: d.base_vertice,
                 viewport: vp,
                 tijera: d.est.tijera,
-                cull: d.est.cull,
-                horario: d.est.horario,
+                referencia: d.est.referencia,
+                sesgo: d.est.sesgo,
                 deltas,
             });
         }
@@ -997,7 +1071,14 @@ impl Cliente {
             let v: Vec<String> = dibujos.iter().zip(&desplazar).map(|(d, des)| format!("{} «{}»{}", d.est.pipeline.unwrap_or(0), d.est.pipeline.and_then(|id| self.renders.get(&id)).map(|r| r.nombre.as_str()).unwrap_or("?"), if *des { " (desplazada)" } else { "" })).collect();
             format!("pase {w}x{h} con {} dibujos: {}", ds.len(), v.join(", "))
         });
-        m.pase_render(&cps, &ds)?;
+        m.pase_render(&cps, pp.as_ref().map(|(_, p)| p), &ds)?;
+        if let Some((t, p)) = &pp {
+            if p.guardar.iter().any(|g| *g) {
+                if let Some(tx) = self.texturas.get(t) {
+                    Self::sincronizar(m, tx, false)?;
+                }
+            }
+        }
         traza(|| "pase terminado".into());
         for t in &escritas_ind {
             if let Some(tx) = self.texturas.get(t) {
@@ -1047,6 +1128,23 @@ struct Enlaces {
     samplers: HashMap<u32, u32>,
 }
 
+/// Lo que distingue a los pipelines de Vulkan de un mismo pipeline de render de Metal: la clase de topología y el estado
+/// que en Vulkan 1.2 va en el pipeline (cull, sentido, profundidad y estarcido, si hay sesgo).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Variante {
+    topologia: i32,
+    cull: u32,
+    horario: bool,
+    prof: ProfEstado,
+    sesgo: bool,
+}
+
+impl Variante {
+    fn de(d: &DibujoDesc) -> Variante {
+        Variante { topologia: formatos::topologia(d.prim).as_raw(), cull: d.est.cull.as_raw(), horario: d.est.horario, prof: d.est.prof, sesgo: d.est.sesgo != [0.0; 3] }
+    }
+}
+
 #[derive(Clone)]
 struct EstadoRender {
     pipeline: Option<u32>,
@@ -1055,11 +1153,26 @@ struct EstadoRender {
     tijera: Option<[i32; 4]>,
     cull: vk::CullModeFlags,
     horario: bool,
+    prof: ProfEstado,
+    /// referencia del estarcido (frente, dorso)
+    referencia: [u32; 2],
+    /// sesgo de profundidad: constante, pendiente y límite
+    sesgo: [f32; 3],
 }
 
 impl Default for EstadoRender {
     fn default() -> Self {
-        EstadoRender { pipeline: None, viewport: [0.0; 6], hay_viewport: false, tijera: None, cull: vk::CullModeFlags::NONE, horario: true }
+        EstadoRender {
+            pipeline: None,
+            viewport: [0.0; 6],
+            hay_viewport: false,
+            tijera: None,
+            cull: vk::CullModeFlags::NONE,
+            horario: true,
+            prof: ProfEstado::default(),
+            referencia: [0, 0],
+            sesgo: [0.0; 3],
+        }
     }
 }
 

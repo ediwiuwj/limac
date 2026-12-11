@@ -56,6 +56,9 @@ fn main() {
         if std::env::args().nth(1).as_deref() == Some("memoria") {
             std::process::exit(memoria(d));
         }
+        if std::env::args().nth(1).as_deref() == Some("profundidad") {
+            std::process::exit(profundidad(d));
+        }
         std::process::exit(0);
     }
 }
@@ -400,3 +403,201 @@ fn memoria(d: Id) -> i32 {
     println!("memoria: {}", if fallos == 0 { "CORRECTO".to_string() } else { format!("{fallos} fallos") });
     if fallos == 0 { 0 } else { 6 }
 }
+
+/// Un cuadro de dos triángulos de (x0, y0) a (x1, y1) en coordenadas normalizadas de Metal (Y hacia arriba) a la
+/// profundidad z, con el formato de vértice de `std_vert0_lpf` (posición float4 y color float4, paso 32). Con
+/// `horario`, los dos triángulos van en sentido horario vistos con la Y hacia arriba; si no, antihorario.
+fn cuadro(x0: f32, y0: f32, x1: f32, y1: f32, z: f32, horario: bool) -> Vec<f32> {
+    let mut v = Vec::new();
+    let tri = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| if horario { [a, c, b] } else { [a, b, c] };
+    for t in [tri((x0, y0), (x1, y0), (x0, y1)), tri((x1, y0), (x1, y1), (x0, y1))] {
+        for (x, y) in t {
+            v.extend_from_slice(&[x, y, z, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        }
+    }
+    v
+}
+
+/// Profundidad, estarcido y cull: se limpia el color a rojo y se dibuja con `attachment_clear_frag_lpf`, que pinta
+/// (0, 0, 0, 0); un píxel negro es un dibujo que pasó las pruebas y uno rojo, uno que no. Comprueba la comparación de
+/// profundidad (Less) con y sin escribirla, que la profundidad se guarda entre pases (carga Load), el estarcido (se
+/// escribe 1 en la mitad de arriba sin tocar el color y se dibuja con Equal 1), el sesgo de profundidad y el cull de
+/// las caras de detrás con los dos sentidos.
+fn profundidad(d: Id) -> i32 {
+    const RUTA: &str = "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib";
+    const N: u64 = 64;
+    let mut fallos = 0;
+    let mut ver = |ok: bool, que: &str| {
+        println!("  {} {que}", if ok { "ok   " } else { "FALLO" });
+        if !ok {
+            fallos += 1;
+        }
+    };
+    // SAFETY: d es un MTLDevice; clases y selectores de Metal con sus firmas.
+    unsafe {
+        let nuevo = |c: &str| -> Id { objc::m0(objc::m0::<Id>(objc::clase(c), "alloc"), "init") };
+        let mut err: Id = std::ptr::null_mut();
+        let lib: Id = objc::m2(d, "newLibraryWithFile:error:", objc::nsstring(RUTA), &mut err as *mut Id);
+        if lib.is_null() {
+            println!("biblioteca: nil");
+            return 3;
+        }
+        let vf: Id = objc::m1(lib, "newFunctionWithName:", objc::nsstring("std_vert0_lpf"));
+        let ff: Id = objc::m1(lib, "newFunctionWithName:", objc::nsstring("attachment_clear_frag_lpf"));
+        // pipeline con color BGRA8 y profundidad/estarcido Depth32Float_Stencil8 (260); `mascara` = colorWriteMask
+        let pipeline = |mascara: u64| -> Id {
+            let pd: Id = nuevo("MTLRenderPipelineDescriptor");
+            objc::m1::<Id, ()>(pd, "setVertexFunction:", vf);
+            objc::m1::<Id, ()>(pd, "setFragmentFunction:", ff);
+            let ca0: Id = objc::m1(objc::m0::<Id>(pd, "colorAttachments"), "objectAtIndexedSubscript:", 0u64);
+            objc::m1::<u64, ()>(ca0, "setPixelFormat:", 80);
+            objc::m1::<u64, ()>(ca0, "setWriteMask:", mascara);
+            objc::m1::<u64, ()>(pd, "setDepthAttachmentPixelFormat:", 260);
+            objc::m1::<u64, ()>(pd, "setStencilAttachmentPixelFormat:", 260);
+            let vd: Id = objc::m0(objc::clase("MTLVertexDescriptor"), "vertexDescriptor");
+            let attrs: Id = objc::m0(vd, "attributes");
+            for (i, f, o) in [(0u64, 31u64, 0u64), (1, 29, 0), (3, 31, 16)] {
+                let a: Id = objc::m1(attrs, "objectAtIndexedSubscript:", i);
+                objc::m1::<u64, ()>(a, "setFormat:", f);
+                objc::m1::<u64, ()>(a, "setOffset:", o);
+                objc::m1::<u64, ()>(a, "setBufferIndex:", 0);
+            }
+            let lo: Id = objc::m1(objc::m0::<Id>(vd, "layouts"), "objectAtIndexedSubscript:", 0u64);
+            objc::m1::<u64, ()>(lo, "setStride:", 32);
+            objc::m1::<Id, ()>(pd, "setVertexDescriptor:", vd);
+            let mut e: Id = std::ptr::null_mut();
+            let p: Id = objc::m2(d, "newRenderPipelineStateWithDescriptor:error:", pd, &mut e as *mut Id);
+            if p.is_null() {
+                println!("pipeline: nil ({})", objc::texto(if e.is_null() { e } else { objc::m0(e, "localizedDescription") }));
+            }
+            p
+        };
+        let p_color = pipeline(15);
+        let p_sin_color = pipeline(0);
+        if p_color.is_null() || p_sin_color.is_null() {
+            return 4;
+        }
+        // estado de profundidad/estarcido: comparación, escribir y el estarcido de las dos caras (None: sin estarcido)
+        let estado = |cmp: u64, escribir: bool, est: Option<(u64, u64)>| -> Id {
+            let dd: Id = nuevo("MTLDepthStencilDescriptor");
+            objc::m1::<u64, ()>(dd, "setDepthCompareFunction:", cmp);
+            objc::m1::<i8, ()>(dd, "setDepthWriteEnabled:", escribir as i8);
+            if let Some((c, pasa)) = est {
+                let sd: Id = nuevo("MTLStencilDescriptor");
+                objc::m1::<u64, ()>(sd, "setStencilCompareFunction:", c);
+                objc::m1::<u64, ()>(sd, "setDepthStencilPassOperation:", pasa);
+                objc::m1::<Id, ()>(dd, "setFrontFaceStencil:", sd);
+                objc::m1::<Id, ()>(dd, "setBackFaceStencil:", sd);
+            }
+            objc::m1(d, "newDepthStencilStateWithDescriptor:", dd)
+        };
+        let td = |f: u64, uso: u64| -> Id {
+            let g: unsafe extern "C" fn(Id, objc::Sel, u64, u64, u64, i8) -> Id = std::mem::transmute(objc::objc_msgSend as *const ());
+            let t = g(objc::clase("MTLTextureDescriptor"), objc::sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), f, N, N, 0);
+            objc::m1::<u64, ()>(t, "setUsage:", uso);
+            t
+        };
+        let color: Id = objc::m1(d, "newTextureWithDescriptor:", td(80, 5));
+        let dprof = td(260, 4);
+        objc::m1::<u64, ()>(dprof, "setStorageMode:", 2);
+        let prof: Id = objc::m1(d, "newTextureWithDescriptor:", dprof);
+        if color.is_null() || prof.is_null() {
+            println!("texturas: nil");
+            return 5;
+        }
+        let mut ident = [0f32; 16];
+        for i in 0..4 {
+            ident[i * 4 + i] = 1.0;
+        }
+        let q: Id = objc::m0(d, "newCommandQueue");
+        // un pase: limpia (o carga) color, profundidad y estarcido y hace los dibujos; devuelve los píxeles BGRA
+        let pase = |cargar: bool, limpiar_prof: f64, dibujos: &[(Id, Id, u32, u64, u64, (f32, f32), Vec<f32>)]| -> Vec<u8> {
+            let rp: Id = objc::m0(objc::clase("MTLRenderPassDescriptor"), "renderPassDescriptor");
+            let a0: Id = objc::m1(objc::m0::<Id>(rp, "colorAttachments"), "objectAtIndexedSubscript:", 0u64);
+            objc::m1::<Id, ()>(a0, "setTexture:", color);
+            objc::m1::<u64, ()>(a0, "setLoadAction:", if cargar { 1 } else { 2 });
+            objc::m1::<u64, ()>(a0, "setStoreAction:", 1);
+            objc::m1::<MTLClearColor, ()>(a0, "setClearColor:", MTLClearColor { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+            let da: Id = objc::m0(rp, "depthAttachment");
+            objc::m1::<Id, ()>(da, "setTexture:", prof);
+            objc::m1::<u64, ()>(da, "setLoadAction:", if cargar { 1 } else { 2 });
+            objc::m1::<u64, ()>(da, "setStoreAction:", 1);
+            objc::m1::<f64, ()>(da, "setClearDepth:", limpiar_prof);
+            let sa: Id = objc::m0(rp, "stencilAttachment");
+            objc::m1::<Id, ()>(sa, "setTexture:", prof);
+            objc::m1::<u64, ()>(sa, "setLoadAction:", if cargar { 1 } else { 2 });
+            objc::m1::<u64, ()>(sa, "setStoreAction:", 1);
+            objc::m1::<u32, ()>(sa, "setClearStencil:", 0);
+            let cb: Id = objc::m0(q, "commandBuffer");
+            let enc: Id = objc::m1(cb, "renderCommandEncoderWithDescriptor:", rp);
+            for (p, ds, referencia, cull, sentido, (sesgo, pendiente), vs) in dibujos {
+                objc::m1::<Id, ()>(enc, "setRenderPipelineState:", *p);
+                objc::m1::<Id, ()>(enc, "setDepthStencilState:", *ds);
+                objc::m1::<u32, ()>(enc, "setStencilReferenceValue:", *referencia);
+                objc::m1::<u64, ()>(enc, "setCullMode:", *cull);
+                objc::m1::<u64, ()>(enc, "setFrontFacingWinding:", *sentido);
+                objc::m3::<f32, f32, f32, ()>(enc, "setDepthBias:slopeScale:clamp:", *sesgo, *pendiente, 0.0);
+                objc::m3::<*const f32, u64, u64, ()>(enc, "setVertexBytes:length:atIndex:", vs.as_ptr(), (vs.len() * 4) as u64, 0);
+                objc::m3::<*const f32, u64, u64, ()>(enc, "setVertexBytes:length:atIndex:", ident.as_ptr(), 64, 2);
+                objc::m3::<u64, u64, u64, ()>(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, (vs.len() / 8) as u64);
+            }
+            objc::m0::<()>(enc, "endEncoding");
+            objc::m0::<()>(cb, "commit");
+            objc::m0::<()>(cb, "waitUntilCompleted");
+            if objc::m0::<u64>(cb, "status") != 4 {
+                println!("  command buffer: estado {}", objc::m0::<u64>(cb, "status"));
+            }
+            let mut px = vec![0u8; (N * N * 4) as usize];
+            let f: unsafe extern "C" fn(Id, objc::Sel, *mut u8, u64, MTLRegion, u64) = std::mem::transmute(objc::objc_msgSend as *const ());
+            f(color, objc::sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), px.as_mut_ptr(), N * 4, MTLRegion { x: 0, y: 0, z: 0, w: N, h: N, d: 1 }, 0);
+            px
+        };
+        // ¿negro (dibujado) en el píxel (x, y) de la ventana (Y hacia abajo)?
+        let negro = |px: &[u8], x: u64, y: u64| -> bool { px[((y * N + x) * 4) as usize..][..4] == [0, 0, 0, 0] };
+        let rojo = |px: &[u8], x: u64, y: u64| -> bool { px[((y * N + x) * 4) as usize..][..4] == [0, 0, 255, 255] };
+        let (izq, der, arriba, abajo) = ((16, 32), (48, 32), (32, 16), (32, 48));
+        let menos_escribe = estado(1, true, None);
+        let menos = estado(1, false, None);
+        let siempre = estado(7, false, None);
+
+        // 1. Less contra la profundidad limpia (0.5): z = 0.7 no pasa, z = 0.3 pasa
+        let px = pase(false, 0.5, &[(p_color, menos, 0, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 0.0, 1.0, 0.7, false)), (p_color, menos, 0, 0, 0, (0.0, 0.0), cuadro(0.0, -1.0, 1.0, 1.0, 0.3, false))]);
+        ver(rojo(&px, izq.0, izq.1) && negro(&px, der.0, der.1), "Less contra la profundidad limpia (izquierda z 0.7 no pasa, derecha z 0.3 pasa)");
+        // 2. escribir la profundidad: primero z = 0.2 a la izquierda (escribe), luego todo a z = 0.4 con Less: solo la derecha
+        let px = pase(false, 1.0, &[(p_sin_color, menos_escribe, 0, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 0.0, 1.0, 0.2, false)), (p_color, menos, 0, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 1.0, 1.0, 0.4, false))]);
+        ver(rojo(&px, izq.0, izq.1) && negro(&px, der.0, der.1), "depthWriteEnabled escribe la profundidad (y writeMask 0 no toca el color)");
+        // 3. sin escribir: el primero no deja rastro y el segundo pasa en todo
+        let px = pase(false, 1.0, &[(p_sin_color, menos, 0, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 0.0, 1.0, 0.2, false)), (p_color, menos, 0, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 1.0, 1.0, 0.4, false))]);
+        ver(negro(&px, izq.0, izq.1) && negro(&px, der.0, der.1), "sin depthWriteEnabled no se escribe la profundidad");
+        // 4. la profundidad se guarda entre pases: pase que escribe z = 0.2 a la izquierda; otro que la carga
+        let _ = pase(false, 1.0, &[(p_sin_color, menos_escribe, 0, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 0.0, 1.0, 0.2, false))]);
+        let px = pase(true, 1.0, &[(p_color, menos, 0, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 1.0, 1.0, 0.4, false))]);
+        ver(rojo(&px, izq.0, izq.1) && negro(&px, der.0, der.1), "la profundidad se guarda y se carga entre pases");
+        // 5. estarcido: se escribe 1 en la mitad de arriba (sin color) y se dibuja todo con Equal 1
+        let escribir_1 = estado(7, false, Some((7, 2)));
+        let igual_1 = estado(7, false, Some((2, 0)));
+        let px = pase(false, 1.0, &[(p_sin_color, escribir_1, 1, 0, 0, (0.0, 0.0), cuadro(-1.0, 0.0, 1.0, 1.0, 0.5, false)), (p_color, igual_1, 1, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 1.0, 1.0, 0.5, false))]);
+        ver(negro(&px, arriba.0, arriba.1) && rojo(&px, abajo.0, abajo.1), "estarcido: Replace con referencia 1 y después Equal 1");
+        // 6. la referencia cuenta: Equal 2 no pasa en ningún sitio
+        let px = pase(false, 1.0, &[(p_sin_color, escribir_1, 1, 0, 0, (0.0, 0.0), cuadro(-1.0, 0.0, 1.0, 1.0, 0.5, false)), (p_color, igual_1, 2, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 1.0, 1.0, 0.5, false))]);
+        ver(rojo(&px, arriba.0, arriba.1) && rojo(&px, abajo.0, abajo.1), "estarcido: Equal con otra referencia (2) no pasa");
+        // 7. sesgo de profundidad: z = 0.5 con Less contra 0.5 no pasa; con sesgo -1000 (unidades) sí
+        let px = pase(false, 0.5, &[(p_color, menos, 0, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 0.0, 1.0, 0.5, false)), (p_color, menos, 0, 0, 0, (-1000.0, 0.0), cuadro(0.0, -1.0, 1.0, 1.0, 0.5, false))]);
+        ver(rojo(&px, izq.0, izq.1) && negro(&px, der.0, der.1), "setDepthBias: con sesgo negativo pasa");
+        // 8. cull: con MTLCullModeBack (2) se descartan las caras de detrás; a la izquierda triángulos horarios (vistos
+        // con la Y de Metal hacia arriba) y a la derecha antihorarios
+        let mitades = |sentido: u64| -> Vec<u8> {
+            pase(false, 1.0, &[(p_color, siempre, 0, 2, sentido, (0.0, 0.0), cuadro(-1.0, -1.0, 0.0, 1.0, 0.5, true)), (p_color, siempre, 0, 2, sentido, (0.0, 0.0), cuadro(0.0, -1.0, 1.0, 1.0, 0.5, false))])
+        };
+        let px = mitades(0);
+        println!("  cull Back, sentido horario: izquierda (horarios) {}, derecha (antihorarios) {}", if negro(&px, izq.0, izq.1) { "dibujada" } else { "descartada" }, if negro(&px, der.0, der.1) { "dibujada" } else { "descartada" });
+        ver(negro(&px, izq.0, izq.1) && rojo(&px, der.0, der.1), "cull Back con MTLWindingClockwise: quedan los horarios");
+        let px = mitades(1);
+        ver(rojo(&px, izq.0, izq.1) && negro(&px, der.0, der.1), "cull Back con MTLWindingCounterClockwise: quedan los antihorarios");
+        let px = pase(false, 1.0, &[(p_color, siempre, 0, 0, 0, (0.0, 0.0), cuadro(-1.0, -1.0, 0.0, 1.0, 0.5, true)), (p_color, siempre, 0, 0, 0, (0.0, 0.0), cuadro(0.0, -1.0, 1.0, 1.0, 0.5, false))]);
+        ver(negro(&px, izq.0, izq.1) && negro(&px, der.0, der.1), "sin cull se dibujan los dos sentidos");
+    }
+    println!("profundidad: {fallos} fallos");
+    if fallos == 0 { 0 } else { 6 }
+}
+

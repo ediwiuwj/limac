@@ -54,6 +54,11 @@ fn probar_destino(rv: &str, rf: &str, enlazadas: &[String]) -> Res<()> {
         enlaces_vertices: Vec::new(),
         colores: vec![(fmt, Mezcla::default())],
         topologia: vk::PrimitiveTopology::TRIANGLE_LIST,
+        formato_prof: vk::Format::UNDEFINED,
+        prof: Default::default(),
+        cull: vk::CullModeFlags::NONE,
+        horario: true,
+        sesgo: false,
     })?;
     let pos = m.buffer(4096)?;
     let vs: [[f32; 4]; 3] = [[-1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0], [-1.0, 1.0, 0.0, 1.0]];
@@ -87,12 +92,12 @@ fn probar_destino(rv: &str, rf: &str, enlazadas: &[String]) -> Res<()> {
                 viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
                 deltas: [v.desplazamientos.iter().map(|_| (desplazar % alin) as u32).collect(), Vec::new()],
                 tijera: None,
-                cull: vk::CullModeFlags::NONE,
-                horario: false,
+                referencia: [0, 0],
+                sesgo: [0.0; 3],
             }
         };
         let dibujos: Vec<Dibujo> = (0..veces).map(|_| dibujo()).collect();
-        m.pase_render(&colores, &dibujos)?;
+        m.pase_render(&colores, None, &dibujos)?;
         let down = m.buffer(64 * 64 * 4)?;
         m.copiar(&tx, &down, false)?;
         let px = |x: usize, y: usize| -> [u8; 4] { down.bytes()[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].try_into().unwrap() };
@@ -141,6 +146,11 @@ pub fn probar_render(a: Vec<String>) -> Res<()> {
         enlaces_vertices: vec![EnlaceVertices { buffer: 0, paso: 32, por_instancia: false }],
         colores: f.colores.iter().map(|_| (fmt, Mezcla::default())).collect(),
         topologia: vk::PrimitiveTopology::TRIANGLE_LIST,
+        formato_prof: vk::Format::UNDEFINED,
+        prof: Default::default(),
+        cull: vk::CullModeFlags::NONE,
+        horario: true,
+        sesgo: false,
     })?;
     // vértices: posición (float4) y color (float4)
     let vb = m.buffer(4096)?;
@@ -174,10 +184,10 @@ pub fn probar_render(a: Vec<String>) -> Res<()> {
         viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
         deltas: Default::default(),
         tijera: None,
-        cull: vk::CullModeFlags::NONE,
-        horario: false,
+        referencia: [0, 0],
+        sesgo: [0.0; 3],
     };
-    m.pase_render(&colores, &[dib])?;
+    m.pase_render(&colores, None, &[dib])?;
     let down = m.buffer(64 * 64 * 4)?;
     m.copiar(&texturas[0], &down, false)?;
     let px = |x: usize, y: usize| -> [u8; 4] { down.bytes()[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].try_into().unwrap() };

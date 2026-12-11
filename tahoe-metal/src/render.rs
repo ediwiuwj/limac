@@ -624,6 +624,7 @@ fn nuevo_pipeline_render(d: Id, error: *mut Id) -> Id {
                 funcion(f, &mut e);
             }
         }
+        e.u32(objc::m0::<u64>(d, "stencilAttachmentPixelFormat") as u32);
     }
     match pedir(tipo::PIPELINE_RENDER, &e.0) {
         Ok(_) => crear(&clases_render().pipeline, PipelineRender { id, visibles, etiqueta: std::ptr::null_mut() }),
@@ -655,6 +656,7 @@ extern "C-unwind" fn cb_render(this: Id, _cmd: Sel, d: Id) -> Id {
     let Some(c) = estado::<CommandBuffer>(this) else { return std::ptr::null_mut() };
     let _ = c;
     let mut colores = Vec::new();
+    let mut prof = [0u32; 12];
     // SAFETY: d es un MTLRenderPassDescriptor.
     unsafe {
         let cas: Id = objc::m0(d, "colorAttachments");
@@ -666,14 +668,35 @@ extern "C-unwind" fn cb_render(this: Id, _cmd: Sel, d: Id) -> Id {
             let cc: MTLClearColor = objc::m0_stret(a, "clearColor");
             colores.push((tx.id, objc::m0::<u64>(a, "level") as u32, objc::m0::<u64>(a, "slice") as u32, objc::m0::<u64>(a, "loadAction") as u32, objc::m0::<u64>(a, "storeAction") as u32, [cc.r as f32, cc.g as f32, cc.b as f32, cc.a as f32]));
         }
+        // profundidad y estarcido (orden::PROF_PASE)
+        let da: Id = objc::m0(d, "depthAttachment");
+        let dt: Id = if da.is_null() { std::ptr::null_mut() } else { objc::m0(da, "texture") };
+        if let Some(tx) = estado::<Textura>(dt) {
+            clases::retener_cb_obj(this, dt);
+            let g = objc::m0::<u64>(da, "storeAction");
+            prof[..6].copy_from_slice(&[tx.id, objc::m0::<u64>(da, "level") as u32, objc::m0::<u64>(da, "slice") as u32, objc::m0::<u64>(da, "loadAction") as u32, (g != 0) as u32, (objc::m0::<f64>(da, "clearDepth") as f32).to_bits()]);
+        }
+        let sa: Id = objc::m0(d, "stencilAttachment");
+        let st: Id = if sa.is_null() { std::ptr::null_mut() } else { objc::m0(sa, "texture") };
+        if let Some(tx) = estado::<Textura>(st) {
+            clases::retener_cb_obj(this, st);
+            let g = objc::m0::<u64>(sa, "storeAction");
+            prof[6..].copy_from_slice(&[tx.id, objc::m0::<u64>(sa, "level") as u32, objc::m0::<u64>(sa, "slice") as u32, objc::m0::<u64>(sa, "loadAction") as u32, (g != 0) as u32, objc::m0::<u32>(sa, "clearStencil")]);
+        }
     }
-    let enc = crear(&clases_render().encoder, Encoder { cb: retener(this), etiqueta: std::ptr::null_mut() });
+    let enc = crear(&clases_render().encoder, Encoder::nuevo(this));
     if let Some(o) = ordenes(enc) {
         o.u32(orden::PASE).u32(colores.len() as u32);
         for (t, nivel, capa, carga, guardar, col) in colores {
             o.u32(t).u32(nivel).u32(capa).u32(carga).u32((guardar != 0) as u32);
             for x in col {
                 o.u32(x.to_bits());
+            }
+        }
+        if prof[0] != 0 || prof[6] != 0 {
+            o.u32(orden::PROF_PASE);
+            for x in prof {
+                o.u32(x);
             }
         }
     }
@@ -785,16 +808,49 @@ extern "C-unwind" fn ren_tijera(this: Id, _cmd: Sel, r: MTLScissorRect) {
         o.u32(orden::TIJERA).u32(r.x as u32).u32(r.y as u32).u32(r.w as u32).u32(r.h as u32);
     }
 }
-static CULL: Mutex<(u32, u32)> = Mutex::new((0, 0));
-extern "C-unwind" fn ren_cull(this: Id, _cmd: Sel, c: u64) {
-    let w = CULL.lock().map(|g| g.1).unwrap_or(0);
+/// setCullMode: y setFrontFacingWinding: van juntos al servidor; cada encoder guarda los dos.
+fn mandar_cull(this: Id) {
+    let Some(e) = estado::<Encoder>(this) else { return };
+    let (c, w) = (e.cull, e.sentido);
     if let Some(o) = ordenes(this) {
-        o.u32(orden::CULL).u32(c as u32).u32(w);
+        o.u32(orden::CULL).u32(c).u32(w);
     }
 }
-extern "C-unwind" fn ren_sentido(_this: Id, _cmd: Sel, w: u64) {
-    if let Ok(mut g) = CULL.lock() {
-        g.1 = w as u32;
+extern "C-unwind" fn ren_cull(this: Id, _cmd: Sel, c: u64) {
+    if let Some(e) = estado::<Encoder>(this) {
+        e.cull = c as u32;
+    }
+    mandar_cull(this);
+}
+extern "C-unwind" fn ren_sentido(this: Id, _cmd: Sel, w: u64) {
+    if let Some(e) = estado::<Encoder>(this) {
+        e.sentido = w as u32;
+    }
+    mandar_cull(this);
+}
+extern "C-unwind" fn ren_prof_estado(this: Id, _cmd: Sel, ds: Id) {
+    clases::retener_en_cb(this, ds);
+    let Some(st) = estado::<DepthStencil>(ds) else { return };
+    if let Some(o) = ordenes(this) {
+        o.u32(orden::PROF_ESTADO);
+        for x in st.datos {
+            o.u32(x);
+        }
+    }
+}
+extern "C-unwind" fn ren_referencia(this: Id, _cmd: Sel, r: u32) {
+    if let Some(o) = ordenes(this) {
+        o.u32(orden::REFERENCIA).u32(r).u32(r);
+    }
+}
+extern "C-unwind" fn ren_referencias(this: Id, _cmd: Sel, f: u32, b: u32) {
+    if let Some(o) = ordenes(this) {
+        o.u32(orden::REFERENCIA).u32(f).u32(b);
+    }
+}
+extern "C-unwind" fn ren_sesgo(this: Id, _cmd: Sel, sesgo: f32, pendiente: f32, limite: f32) {
+    if let Some(o) = ordenes(this) {
+        o.u32(orden::SESGO).u32(sesgo.to_bits()).u32(pendiente.to_bits()).u32(limite.to_bits());
     }
 }
 fn dibujar(this: Id, prim: u64, primero: u64, cuenta: u64, inst: u64, pinst: u64) {
@@ -888,6 +944,8 @@ extern "C-unwind" fn blit_buf_a_tex_opt(
 
 pub struct DepthStencil {
     etiqueta: Id,
+    /// lo que va en orden::PROF_ESTADO: comparación, escribir y las dos caras del estarcido
+    datos: [u32; 16],
 }
 con_etiqueta!(DepthStencil);
 impl Drop for DepthStencil {
@@ -896,9 +954,37 @@ impl Drop for DepthStencil {
     }
 }
 static CLASE_DS: OnceLock<Clase> = OnceLock::new();
-extern "C-unwind" fn dev_depth_stencil(_this: Id, _cmd: Sel, _d: Id) -> Id {
+/// MTLStencilDescriptor → {activo, comparación, fallo, fallo de profundidad, pasa, máscara de lectura y de escritura}.
+/// Activo si hace algo (Metal pone por defecto «always» y «keep», que es como no tenerlo).
+fn cara_estarcido(s: Id) -> [u32; 7] {
+    if s.is_null() {
+        return [0, 7, 0, 0, 0, 0xffff_ffff, 0xffff_ffff];
+    }
+    // SAFETY: s es un MTLStencilDescriptor.
+    unsafe {
+        let u = |x: &str| objc::m0::<u64>(s, x) as u32;
+        let (c, f, fp, p) = (u("stencilCompareFunction"), u("stencilFailureOperation"), u("depthFailureOperation"), u("depthStencilPassOperation"));
+        let activo = c != 7 || f != 0 || fp != 0 || p != 0;
+        [activo as u32, c, f, fp, p, objc::m0::<u32>(s, "readMask"), objc::m0::<u32>(s, "writeMask")]
+    }
+}
+
+extern "C-unwind" fn dev_depth_stencil(_this: Id, _cmd: Sel, d: Id) -> Id {
     let Some(c) = CLASE_DS.get() else { return std::ptr::null_mut() };
-    crear(c, DepthStencil { etiqueta: std::ptr::null_mut() })
+    let mut datos = [0u32; 16];
+    datos[0] = 7;
+    datos[2..9].copy_from_slice(&cara_estarcido(std::ptr::null_mut()));
+    datos[9..16].copy_from_slice(&cara_estarcido(std::ptr::null_mut()));
+    if !d.is_null() {
+        // SAFETY: d es un MTLDepthStencilDescriptor.
+        unsafe {
+            datos[0] = objc::m0::<u64>(d, "depthCompareFunction") as u32;
+            datos[1] = objc::m0::<Bool>(d, "isDepthWriteEnabled") as u32;
+            datos[2..9].copy_from_slice(&cara_estarcido(objc::m0(d, "frontFaceStencil")));
+            datos[9..16].copy_from_slice(&cara_estarcido(objc::m0(d, "backFaceStencil")));
+        }
+    }
+    crear(c, DepthStencil { etiqueta: std::ptr::null_mut(), datos })
 }
 
 // ------------------------------------------------------------------ registro
@@ -964,8 +1050,10 @@ pub fn registrar(dispositivo: Class) {
         ("setCullMode:", ren_cull as Imp, "v@:Q"),
         ("setFrontFacingWinding:", ren_sentido as Imp, "v@:Q"),
         ("setTriangleFillMode:", ren_nada_u as Imp, "v@:Q"),
-        ("setDepthStencilState:", ren_nada_o as Imp, "v@:@"),
-        ("setStencilReferenceValue:", ren_nada_u as Imp, "v@:I"),
+        ("setDepthStencilState:", ren_prof_estado as Imp, "v@:@"),
+        ("setStencilReferenceValue:", ren_referencia as Imp, "v@:I"),
+        ("setStencilFrontReferenceValue:backReferenceValue:", ren_referencias as Imp, "v@:II"),
+        ("setDepthBias:slopeScale:clamp:", ren_sesgo as Imp, "v@:fff"),
         ("setBlendColorRed:green:blue:alpha:", ren_color as Imp, "v@:ffff"),
         ("drawPrimitives:vertexStart:vertexCount:", ren_dibujar as Imp, "v@:QQQ"),
         ("drawPrimitives:vertexStart:vertexCount:instanceCount:", ren_dibujar_inst as Imp, "v@:QQQQ"),

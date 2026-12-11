@@ -844,6 +844,15 @@ extern "C-unwind" fn cb_tiempo(_this: Id, _cmd: Sel) -> f64 {
 pub struct Encoder {
     pub(crate) cb: Id,
     pub(crate) etiqueta: Id,
+    /// MTLCullMode y MTLWinding del encoder (van juntos al servidor en orden::CULL)
+    pub(crate) cull: u32,
+    pub(crate) sentido: u32,
+}
+
+impl Encoder {
+    pub(crate) fn nuevo(cb: Id) -> Encoder {
+        Encoder { cb: retener(cb), etiqueta: std::ptr::null_mut(), cull: 0, sentido: 0 }
+    }
 }
 etiqueta_de!(Encoder);
 
@@ -878,7 +887,7 @@ pub(crate) fn retener_en_cb(enc: Id, obj: Id) {
 }
 
 extern "C-unwind" fn cb_computo(this: Id, _cmd: Sel) -> Id {
-    let e = crear(&clases().computo, Encoder { cb: retener(this), etiqueta: std::ptr::null_mut() });
+    let e = crear(&clases().computo, Encoder::nuevo(this));
     // SAFETY: objeto recién creado.
     unsafe { objc::m0(e, "autorelease") }
 }
@@ -886,7 +895,7 @@ extern "C-unwind" fn cb_computo_tipo(this: Id, cmd: Sel, _tipo: u64) -> Id {
     cb_computo(this, cmd)
 }
 extern "C-unwind" fn cb_blit(this: Id, _cmd: Sel) -> Id {
-    let e = crear(&clases().blit, Encoder { cb: retener(this), etiqueta: std::ptr::null_mut() });
+    let e = crear(&clases().blit, Encoder::nuevo(this));
     // SAFETY: objeto recién creado.
     unsafe { objc::m0(e, "autorelease") }
 }

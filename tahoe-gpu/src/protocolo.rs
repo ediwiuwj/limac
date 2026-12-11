@@ -48,7 +48,8 @@ pub mod tipo {
     /// función de paso}, u32 n colores, n × {u32 formato (MTLPixelFormat), u32 mezcla activa, 6 × u32 factores y
     /// operaciones (MTLBlendFactor/MTLBlendOperation: src rgb, dst rgb, op rgb, src alfa, dst alfa, op alfa), u32
     /// máscara (MTLColorWriteMask)}, u32 formato de profundidad, u32 clase de topología, [opcional] 2 × {u32 n, n ×
-    /// función} (las linkedFunctions del vertex y del fragment, con el mismo formato que vertex y fragment)}.
+    /// función} (las linkedFunctions del vertex y del fragment, con el mismo formato que vertex y fragment), [opcional]
+    /// u32 formato de estarcido}.
     /// Constantes: {u32 n, n × {u32 índice, u32 tipo (MTLDataType), bytes valor}}. Respuesta vacía.
     pub const PIPELINE_RENDER: u32 = 11;
     /// driver → servidor: forma de un argument buffer (newArgumentEncoderWithBufferIndex:) {u32 biblioteca, texto
@@ -124,6 +125,18 @@ pub mod orden {
     pub const FIN_PASE: u32 = 22;
     /// copia buffer → textura {u32 buf, u64 off, u32 bpr, u32 tex, u32 capa, u32 nivel, 3×u32 origen, 3×u32 tamaño}
     pub const COPIA_BUF_TEX: u32 = 23;
+    /// profundidad y estarcido del pase (justo tras PASE) {u32 textura de profundidad (0: ninguna), u32 nivel, u32 capa,
+    /// u32 carga, u32 guardar, f32 profundidad de limpiar, u32 textura de estarcido (0: ninguna), u32 nivel, u32 capa,
+    /// u32 carga, u32 guardar, u32 estarcido de limpiar}
+    pub const PROF_PASE: u32 = 24;
+    /// estado de profundidad y estarcido (MTLDepthStencilDescriptor) {u32 comparación (MTLCompareFunction), u32
+    /// escribir profundidad, 2 × (frente, dorso) {u32 activo, u32 comparación, u32 fallo, u32 fallo de profundidad,
+    /// u32 pasa (MTLStencilOperation), u32 máscara de lectura, u32 máscara de escritura}}
+    pub const PROF_ESTADO: u32 = 26;
+    /// {u32 referencia del frente, u32 del dorso} (setStencilReferenceValue[s]:)
+    pub const REFERENCIA: u32 = 27;
+    /// {3 × f32: sesgo, pendiente, límite} (setDepthBias:slopeScale:clamp:)
+    pub const SESGO: u32 = 30;
 }
 
 /// Lo que el servidor cuenta de la GPU (MTLDevice: name, registryID, maxBufferLength...).

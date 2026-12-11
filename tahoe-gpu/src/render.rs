@@ -63,6 +63,92 @@ impl Default for Mezcla {
     }
 }
 
+/// Una cara del estarcido (MTLStencilDescriptor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Estarcido {
+    pub activo: bool,
+    /// MTLCompareFunction
+    pub comparacion: u32,
+    /// MTLStencilOperation: fallo del estarcido, fallo de la profundidad, pasa
+    pub fallo: u32,
+    pub fallo_prof: u32,
+    pub pasa: u32,
+    pub lectura: u32,
+    pub escritura: u32,
+}
+
+impl Default for Estarcido {
+    fn default() -> Self {
+        Estarcido { activo: false, comparacion: 7, fallo: 0, fallo_prof: 0, pasa: 0, lectura: !0, escritura: !0 }
+    }
+}
+
+/// Estado de profundidad y estarcido (MTLDepthStencilState). Por defecto el de Metal sin estado: siempre pasa y no
+/// escribe la profundidad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProfEstado {
+    /// MTLCompareFunction de la profundidad
+    pub comparacion: u32,
+    pub escribir: bool,
+    /// frente y dorso
+    pub estarcido: [Estarcido; 2],
+}
+
+impl Default for ProfEstado {
+    fn default() -> Self {
+        ProfEstado { comparacion: 7, escribir: false, estarcido: [Estarcido::default(); 2] }
+    }
+}
+
+impl ProfEstado {
+    /// Lo que manda orden::PROF_ESTADO (16 palabras).
+    pub fn de_palabras(w: &[u32; 16]) -> ProfEstado {
+        let cara = |c: &[u32]| Estarcido { activo: c[0] != 0, comparacion: c[1], fallo: c[2], fallo_prof: c[3], pasa: c[4], lectura: c[5], escritura: c[6] };
+        ProfEstado { comparacion: w[0], escribir: w[1] != 0, estarcido: [cara(&w[2..9]), cara(&w[9..16])] }
+    }
+}
+
+/// MTLCompareFunction → Vulkan.
+pub fn comparacion(c: u32) -> vk::CompareOp {
+    match c {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+/// MTLStencilOperation → Vulkan.
+pub fn operacion_estarcido(o: u32) -> vk::StencilOp {
+    match o {
+        1 => vk::StencilOp::ZERO,
+        2 => vk::StencilOp::REPLACE,
+        3 => vk::StencilOp::INCREMENT_AND_CLAMP,
+        4 => vk::StencilOp::DECREMENT_AND_CLAMP,
+        5 => vk::StencilOp::INVERT,
+        6 => vk::StencilOp::INCREMENT_AND_WRAP,
+        7 => vk::StencilOp::DECREMENT_AND_WRAP,
+        _ => vk::StencilOp::KEEP,
+    }
+}
+
+fn cara(e: &Estarcido) -> vk::StencilOpState {
+    if !e.activo {
+        return vk::StencilOpState::default().fail_op(vk::StencilOp::KEEP).pass_op(vk::StencilOp::KEEP).depth_fail_op(vk::StencilOp::KEEP).compare_op(vk::CompareOp::ALWAYS);
+    }
+    vk::StencilOpState::default()
+        .fail_op(operacion_estarcido(e.fallo))
+        .depth_fail_op(operacion_estarcido(e.fallo_prof))
+        .pass_op(operacion_estarcido(e.pasa))
+        .compare_op(comparacion(e.comparacion))
+        .compare_mask(e.lectura)
+        .write_mask(e.escritura)
+}
+
 pub struct DescRender<'a> {
     pub vertex: &'a Traduccion,
     pub fragment: Option<&'a Traduccion>,
@@ -71,6 +157,15 @@ pub struct DescRender<'a> {
     /// formato y mezcla de cada color (índice = render target)
     pub colores: Vec<(vk::Format, Mezcla)>,
     pub topologia: vk::PrimitiveTopology,
+    /// formato del adjunto de profundidad/estarcido (UNDEFINED: sin él)
+    pub formato_prof: vk::Format,
+    pub prof: ProfEstado,
+    /// cara que se descarta y sentido de la cara de delante (setCullMode:, setFrontFacingWinding:); en Vulkan 1.2 van
+    /// en el pipeline, así que hay uno por combinación
+    pub cull: vk::CullModeFlags,
+    pub horario: bool,
+    /// hay sesgo de profundidad (el valor es dinámico)
+    pub sesgo: bool,
 }
 
 pub struct PipelineRender {
@@ -103,6 +198,19 @@ pub enum Carga {
     DaIgual,
 }
 
+/// Adjunto de profundidad/estarcido de un pase (MTLRenderPassDepthAttachmentDescriptor y el de estarcido, sobre la
+/// misma textura: Vulkan no admite dos adjuntos separados en un subpase).
+pub struct ProfPase<'a> {
+    pub textura: &'a Textura,
+    pub nivel: u32,
+    pub capa: u32,
+    /// carga y guardar de la profundidad y del estarcido
+    pub cargas: [vk::AttachmentLoadOp; 2],
+    pub guardar: [bool; 2],
+    pub limpiar_prof: f32,
+    pub limpiar_estarcido: u32,
+}
+
 pub struct ColorPase<'a> {
     pub textura: &'a Textura,
     pub nivel: u32,
@@ -126,14 +234,20 @@ pub struct Dibujo<'a> {
     /// x, y, ancho, alto, profundidad mínima y máxima (como MTLViewport)
     pub viewport: [f32; 6],
     pub tijera: Option<[i32; 4]>,
-    pub cull: vk::CullModeFlags,
-    pub horario: bool,
+    /// referencia del estarcido (frente, dorso)
+    pub referencia: [u32; 2],
+    /// sesgo de profundidad: constante, pendiente y límite
+    pub sesgo: [f32; 3],
     /// Desplazamientos de buffer del vertex y del fragment (variante con desplazamientos; si no, vacíos).
     pub deltas: [Vec<u32>; 2],
 }
 
-fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::AttachmentLoadOp], guardar: &[bool]) -> Res<vk::RenderPass> {
-    let att: Vec<vk::AttachmentDescription> = formatos
+/// Formato de profundidad y cargas/guardar de la profundidad y del estarcido.
+type ProfCompat = (vk::Format, [vk::AttachmentLoadOp; 2], [bool; 2]);
+
+fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::AttachmentLoadOp], guardar: &[bool], prof: Option<ProfCompat>) -> Res<vk::RenderPass> {
+    let st = |g: bool| if g { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE };
+    let mut att: Vec<vk::AttachmentDescription> = formatos
         .iter()
         .enumerate()
         .map(|(i, &f)| {
@@ -149,16 +263,34 @@ fn pase_compatible(d: &ash::Device, formatos: &[vk::Format], cargas: &[vk::Attac
         })
         .collect();
     let refs: Vec<vk::AttachmentReference> = (0..formatos.len() as u32).map(|i| vk::AttachmentReference::default().attachment(i).layout(vk::ImageLayout::GENERAL)).collect();
+    let mut ref_prof = vk::AttachmentReference::default().attachment(vk::ATTACHMENT_UNUSED).layout(vk::ImageLayout::GENERAL);
+    if let Some((f, c, g)) = prof {
+        ref_prof.attachment = att.len() as u32;
+        att.push(
+            vk::AttachmentDescription::default()
+                .format(f)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(c[0])
+                .store_op(st(g[0]))
+                .stencil_load_op(c[1])
+                .stencil_store_op(st(g[1]))
+                .initial_layout(vk::ImageLayout::GENERAL)
+                .final_layout(vk::ImageLayout::GENERAL),
+        );
+    }
     // cada color es también input attachment (el fragment puede leer el destino, `[[color(n)]]`), siempre, para que
     // todos los pases con los mismos formatos sean compatibles; la autodependencia permite la barrera entre dibujos
-    let sub = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&refs).input_attachments(&refs)];
+    let mut sub = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&refs).input_attachments(&refs)];
+    if prof.is_some() {
+        sub[0] = sub[0].depth_stencil_attachment(&ref_prof);
+    }
     let dep = [vk::SubpassDependency::default()
         .src_subpass(0)
         .dst_subpass(0)
-        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-        .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
-        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-        .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ)
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+        .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
+        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ)
         .dependency_flags(vk::DependencyFlags::BY_REGION)];
     // SAFETY: estructuras válidas de este dispositivo.
     unsafe { d.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&att).subpasses(&sub).dependencies(&dep), None) }.map_err(err("vkCreateRenderPass"))
@@ -189,7 +321,8 @@ impl Motor {
             }
             let layout = d.create_pipeline_layout(&lci, None).map_err(err("pl"))?;
             let formatos: Vec<vk::Format> = desc.colores.iter().map(|c| c.0).collect();
-            let pase = pase_compatible(d, &formatos, &[], &[])?;
+            let prof_compat = (desc.formato_prof != vk::Format::UNDEFINED).then_some((desc.formato_prof, [vk::AttachmentLoadOp::LOAD; 2], [true; 2]));
+            let pase = pase_compatible(d, &formatos, &[], &[], prof_compat)?;
             let mut modulos = Vec::new();
             let mut stages = Vec::new();
             for k in 0..2 {
@@ -209,7 +342,25 @@ impl Motor {
             let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&va);
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(desc.topologia);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-            let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .line_width(1.0)
+                .cull_mode(desc.cull)
+                // el viewport de altura negativa deja la Y como en Metal, así que el sentido es el mismo
+                .front_face(if desc.horario { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE })
+                .depth_bias_enable(desc.sesgo);
+            let aspecto = crate::formatos::aspecto(desc.formato_prof);
+            let p = &desc.prof;
+            let hay_prof = desc.formato_prof != vk::Format::UNDEFINED && aspecto.contains(vk::ImageAspectFlags::DEPTH);
+            let hay_estarcido = desc.formato_prof != vk::Format::UNDEFINED && aspecto.contains(vk::ImageAspectFlags::STENCIL) && p.estarcido.iter().any(|e| e.activo);
+            let dss = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(hay_prof)
+                .depth_write_enable(hay_prof && p.escribir)
+                .depth_compare_op(comparacion(p.comparacion))
+                .stencil_test_enable(hay_estarcido)
+                .front(cara(&p.estarcido[0]))
+                .back(cara(&p.estarcido[1]))
+                .max_depth_bounds(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let cb: Vec<vk::PipelineColorBlendAttachmentState> = desc
                 .colores
@@ -227,7 +378,7 @@ impl Motor {
                 })
                 .collect();
             let cbs = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cb);
-            let din = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::BLEND_CONSTANTS];
+            let din = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::BLEND_CONSTANTS, vk::DynamicState::STENCIL_REFERENCE, vk::DynamicState::DEPTH_BIAS];
             let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&din);
             let ci = [vk::GraphicsPipelineCreateInfo::default()
                 .stages(&stages)
@@ -237,6 +388,7 @@ impl Motor {
                 .rasterization_state(&rs)
                 .multisample_state(&ms)
                 .color_blend_state(&cbs)
+                .depth_stencil_state(&dss)
                 .dynamic_state(&ds)
                 .layout(layout)
                 .render_pass(pase)
@@ -252,9 +404,14 @@ impl Motor {
     }
 
     /// Un pase de render con sus dibujos (un MTLRenderCommandEncoder entero), con espera.
-    pub fn pase_render(&self, colores: &[ColorPase], dibujos: &[Dibujo]) -> Res<()> {
+    pub fn pase_render(&self, colores: &[ColorPase], prof: Option<&ProfPase>, dibujos: &[Dibujo]) -> Res<()> {
         let d = &self.gpu.device;
-        let t0 = colores.first().ok_or("pase sin colores")?.textura;
+        // el tamaño, del primer color o de la profundidad (un pase solo de profundidad, como un mapa de sombras)
+        let (t0, nivel0) = match (colores.first(), prof) {
+            (Some(c), _) => (c.textura, c.nivel),
+            (None, Some(p)) => (p.textura, p.nivel),
+            (None, None) => return Err("pase sin colores ni profundidad".into()),
+        };
         let (ancho, alto) = (t0.ancho, t0.alto);
         // SAFETY: objetos de este dispositivo; todo vive hasta después de la espera.
         unsafe {
@@ -268,7 +425,7 @@ impl Motor {
                 })
                 .collect();
             let guardar: Vec<bool> = colores.iter().map(|c| c.guardar).collect();
-            let pase = pase_compatible(d, &formatos, &cargas, &guardar)?;
+            let pase = pase_compatible(d, &formatos, &cargas, &guardar, prof.map(|p| (p.textura.formato, p.cargas, p.guardar)))?;
             // vistas de un nivel y una capa (las de los attachments no pueden abarcar más)
             let mut vistas: Vec<vk::ImageView> = Vec::new();
             for c in colores {
@@ -278,13 +435,23 @@ impl Motor {
                     .map_err(err("vkCreateImageView"))?;
                 vistas.push(v);
             }
-            let (ancho, alto) = (ancho >> colores[0].nivel, alto >> colores[0].nivel);
+            if let Some(p) = prof {
+                let sr = vk::ImageSubresourceRange::default().aspect_mask(crate::formatos::aspecto(p.textura.formato)).base_mip_level(p.nivel).level_count(1).base_array_layer(p.capa).layer_count(1);
+                let v = d
+                    .create_image_view(&vk::ImageViewCreateInfo::default().image(p.textura.image).view_type(vk::ImageViewType::TYPE_2D).format(p.textura.formato).subresource_range(sr), None)
+                    .map_err(err("vkCreateImageView"))?;
+                vistas.push(v);
+            }
+            let (ancho, alto) = (ancho >> nivel0, alto >> nivel0);
             let (ancho, alto) = (ancho.max(1), alto.max(1));
             let fb = d.create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(pase).attachments(&vistas).width(ancho).height(alto).layers(1), None).map_err(err("vkCreateFramebuffer"))?;
-            let limpiar: Vec<vk::ClearValue> = colores
+            let mut limpiar: Vec<vk::ClearValue> = colores
                 .iter()
                 .map(|c| vk::ClearValue { color: vk::ClearColorValue { float32: if let Carga::Limpiar(v) = c.carga { v } else { [0.0; 4] } } })
                 .collect();
+            if let Some(p) = prof {
+                limpiar.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: p.limpiar_prof, stencil: p.limpiar_estarcido } });
+            }
             // descriptores: un set por etapa y dibujo
             let mut tam: HashMap<vk::DescriptorType, u32> = HashMap::new();
             for dib in dibujos {
@@ -312,7 +479,7 @@ impl Motor {
                                 Some(Enlazado::BufferDesde(buf, off)) => binfos.push((b, i, ty, vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(*off).range(vk::WHOLE_SIZE))),
                                 Some(Enlazado::Textura(t)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(t.vista).image_layout(vk::ImageLayout::GENERAL))),
                                 Some(Enlazado::Sampler(s)) => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().sampler(*s))),
-                                Some(Enlazado::Destino(c)) if (*c as usize) < vistas.len() => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(vistas[*c as usize]).image_layout(vk::ImageLayout::GENERAL))),
+                                Some(Enlazado::Destino(c)) if (*c as usize) < colores.len() => iinfos.push((b, i, ty, vk::DescriptorImageInfo::default().image_view(vistas[*c as usize]).image_layout(vk::ImageLayout::GENERAL))),
                                 Some(Enlazado::Destino(_)) | None => {
                                     d.destroy_descriptor_pool(pool, None);
                                     d.destroy_framebuffer(fb, None);
@@ -363,6 +530,9 @@ impl Motor {
                     d.cmd_set_viewport(cb, 0, &[vk::Viewport { x, y: y + h, width: w, height: -h, min_depth: zn, max_depth: zf }]);
                     let t = dib.tijera.unwrap_or([0, 0, ancho as i32, alto as i32]);
                     d.cmd_set_scissor(cb, 0, &[vk::Rect2D { offset: vk::Offset2D { x: t[0].max(0), y: t[1].max(0) }, extent: vk::Extent2D { width: t[2].max(0) as u32, height: t[3].max(0) as u32 } }]);
+                    d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT, dib.referencia[0]);
+                    d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::BACK, dib.referencia[1]);
+                    d.cmd_set_depth_bias(cb, dib.sesgo[0], dib.sesgo[2], dib.sesgo[1]);
                     for &(b, buf, off) in &dib.vertices {
                         d.cmd_bind_vertex_buffers(cb, b, &[buf.buf], &[off]);
                     }
@@ -375,8 +545,18 @@ impl Motor {
                     }
                 }
                 d.cmd_end_render_pass(cb);
-                let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
-                d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                let mb = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &mb,
+                    &[],
+                    &[],
+                );
             });
             d.destroy_descriptor_pool(pool, None);
             d.destroy_framebuffer(fb, None);
