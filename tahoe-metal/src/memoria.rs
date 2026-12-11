@@ -8,11 +8,13 @@
 //! command buffer se miran antes de enviarlo y sus señales se ponen al acabar.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs::OpenOptions;
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::clases::{self, crear, estado, nueva_clase, retener, retener_en_cb, soltar, Buffer, Clase, Cola, CommandBuffer, ConEtiqueta, Heap, Metodo};
+use crate::clases::{self, crear, estado, nueva_clase, nueva_clase_hija, retener, retener_en_cb, soltar, Buffer, Clase, Cola, CommandBuffer, ConEtiqueta, Heap, Metodo};
 use crate::memoria_logica as ml;
 use crate::objc::{self, Bool, Class, Id, Imp, Sel};
 use crate::render::{self, clases_render, Textura};
@@ -23,12 +25,20 @@ extern "C" {
     fn _Block_release(b: *const c_void);
     fn dispatch_async_f(cola: Id, ctx: *mut c_void, f: extern "C" fn(*mut c_void));
     fn dispatch_get_global_queue(prioridad: isize, flags: usize) -> Id;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn getpid() -> i32;
 }
+
+const PROT_RW: i32 = 3; // PROT_READ | PROT_WRITE
+const MAP_SHARED: i32 = 1;
+static SEQ_EVENTO: AtomicU64 = AtomicU64::new(1);
 
 struct Clases {
     valla: Clase,
     evento: Clase,
     evento_compartido: Clase,
+    handle_evento: Clase,
     conjunto: Clase,
 }
 static CLASES: OnceLock<Clases> = OnceLock::new();
@@ -253,9 +263,77 @@ struct Oyente {
     bloque: *mut c_void,
 }
 
+struct MemCompartida {
+    ruta: String,
+    ptr: *mut AtomicU64,
+}
+// SAFETY: `ptr` apunta a una página mapeada con MAP_SHARED cuyo acceso es únicamente atómico (`AtomicU64`).
+unsafe impl Send for MemCompartida {}
+unsafe impl Sync for MemCompartida {}
+
+impl MemCompartida {
+    fn crear(valor_inicial: u64) -> Option<Self> {
+        let pid = unsafe { getpid() };
+        let seq = SEQ_EVENTO.fetch_add(1, Ordering::Relaxed);
+        let ruta = format!("/private/tmp/tahoe-ev-{pid}-{seq}.shm");
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&ruta).ok()?;
+        f.set_len(4096).ok()?;
+        let p = unsafe { mmap(std::ptr::null_mut(), 4096, PROT_RW, MAP_SHARED, f.as_raw_fd(), 0) };
+        if p.is_null() || p as isize == -1 {
+            return None;
+        }
+        let ptr = p.cast::<AtomicU64>();
+        // SAFETY: página recién mapeada de 4096 bytes alineada a página.
+        unsafe { (*ptr).store(valor_inicial, Ordering::SeqCst) };
+        Some(Self { ruta, ptr })
+    }
+
+    fn abrir(ruta: &str) -> Option<Self> {
+        let f = OpenOptions::new().read(true).write(true).open(ruta).ok()?;
+        let p = unsafe { mmap(std::ptr::null_mut(), 4096, PROT_RW, MAP_SHARED, f.as_raw_fd(), 0) };
+        if p.is_null() || p as isize == -1 {
+            return None;
+        }
+        Some(Self { ruta: ruta.to_string(), ptr: p.cast::<AtomicU64>() })
+    }
+
+    fn leer(&self) -> u64 {
+        // SAFETY: página válida mientras viva `MemCompartida`.
+        unsafe { (*self.ptr).load(Ordering::SeqCst) }
+    }
+
+    fn subir(&self, v: u64) {
+        // SAFETY: página válida mientras viva `MemCompartida`.
+        unsafe {
+            (*self.ptr).fetch_max(v, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for MemCompartida {
+    fn drop(&mut self) {
+        // SAFETY: dirección mapeada por `mmap` de 4096 bytes.
+        unsafe {
+            munmap(self.ptr.cast(), 4096);
+        }
+    }
+}
+
+pub struct HandleEvento {
+    ruta: String,
+    etiqueta: Id,
+}
+impl Drop for HandleEvento {
+    fn drop(&mut self) {
+        soltar(self.etiqueta);
+    }
+}
+
 pub struct Evento {
     estado: Mutex<ml::Evento<Oyente>>,
     cv: Condvar,
+    compartido: Mutex<Option<MemCompartida>>,
+    vigilando: AtomicBool,
     etiqueta: Id,
 }
 impl ConEtiqueta for Evento {
@@ -277,16 +355,41 @@ impl Drop for Evento {
     }
 }
 
+impl Evento {
+    fn valor_compartido(&self) -> Option<u64> {
+        self.compartido.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(MemCompartida::leer)
+    }
+    fn subir_compartido(&self, v: u64) {
+        if let Some(m) = self.compartido.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            m.subir(v);
+        }
+    }
+}
+
 fn nuevo_evento(compartido: bool) -> Id {
     let Some(c) = CLASES.get() else { return std::ptr::null_mut() };
     let clase = if compartido { &c.evento_compartido } else { &c.evento };
-    crear(clase, Evento { estado: Mutex::new(ml::Evento::default()), cv: Condvar::new(), etiqueta: std::ptr::null_mut() })
+    crear(clase, Evento { estado: Mutex::new(ml::Evento::default()), cv: Condvar::new(), compartido: Mutex::new(None), vigilando: AtomicBool::new(false), etiqueta: std::ptr::null_mut() })
 }
 extern "C-unwind" fn dev_evento(_this: Id, _cmd: Sel) -> Id {
     nuevo_evento(false)
 }
 extern "C-unwind" fn dev_evento_compartido(_this: Id, _cmd: Sel) -> Id {
     nuevo_evento(true)
+}
+extern "C-unwind" fn dev_evento_con_handle(_this: Id, _cmd: Sel, h: Id) -> Id {
+    let Some(c) = CLASES.get() else { return std::ptr::null_mut() };
+    let Some(he) = estado::<HandleEvento>(h) else {
+        registro("newSharedEventWithHandle: handle desconocido (nil)");
+        return std::ptr::null_mut();
+    };
+    let Some(mem) = MemCompartida::abrir(&he.ruta) else {
+        registro(&format!("newSharedEventWithHandle: no se pudo abrir {}", he.ruta));
+        return std::ptr::null_mut();
+    };
+    let mut ml_ev = ml::Evento::default();
+    ml_ev.valor = mem.leer();
+    crear(&c.evento_compartido, Evento { estado: Mutex::new(ml_ev), cv: Condvar::new(), compartido: Mutex::new(Some(mem)), vigilando: AtomicBool::new(false), etiqueta: retener(he.etiqueta) })
 }
 
 struct Aviso {
@@ -325,14 +428,16 @@ fn avisar(evento: Id, o: Oyente, valor: u64) {
 /// Pone el valor de un evento y avisa a quien le toque.
 pub(crate) fn poner_valor(ev: Id, v: u64) {
     let Some(e) = estado::<Evento>(ev) else { return };
+    e.subir_compartido(v);
+    let actual = e.valor_compartido().map(|x| x.max(v)).unwrap_or(v);
     let listos = {
         let mut g = e.estado.lock().unwrap_or_else(|e| e.into_inner());
-        let l = g.senalar(v);
+        let l = g.senalar(actual);
         e.cv.notify_all();
         l
     };
     for (_, o) in listos {
-        avisar(ev, o, v);
+        avisar(ev, o, actual);
     }
 }
 
@@ -340,18 +445,33 @@ fn esperar_valor(ev: Id, v: u64, hasta: Duration) -> bool {
     let Some(e) = estado::<Evento>(ev) else { return true };
     let fin = Instant::now() + hasta;
     let mut g = e.estado.lock().unwrap_or_else(|e| e.into_inner());
-    while g.valor < v {
+    loop {
+        if let Some(cv) = e.valor_compartido() {
+            if cv > g.valor {
+                g.valor = cv;
+            }
+        }
+        if g.valor >= v {
+            return true;
+        }
         let ahora = Instant::now();
         if ahora >= fin {
             return false;
         }
-        g = e.cv.wait_timeout(g, fin - ahora).unwrap_or_else(|e| e.into_inner()).0;
+        let paso = if e.valor_compartido().is_some() { (fin - ahora).min(Duration::from_millis(5)) } else { fin - ahora };
+        g = e.cv.wait_timeout(g, paso).unwrap_or_else(|e| e.into_inner()).0;
     }
-    true
 }
 
 extern "C-unwind" fn ev_valor(this: Id, _cmd: Sel) -> u64 {
-    estado::<Evento>(this).map(|e| e.estado.lock().unwrap_or_else(|e| e.into_inner()).valor).unwrap_or(0)
+    let Some(e) = estado::<Evento>(this) else { return 0 };
+    let mut g = e.estado.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cv) = e.valor_compartido() {
+        if cv > g.valor {
+            g.valor = cv;
+        }
+    }
+    g.valor
 }
 extern "C-unwind" fn ev_poner_valor(this: Id, _cmd: Sel, v: u64) {
     poner_valor(this, v);
@@ -363,20 +483,93 @@ extern "C-unwind" fn ev_escuchar(this: Id, _cmd: Sel, oyente: Id, valor: u64, bl
     }
     // SAFETY: bloque de notifyListener:atValue:block:.
     let o = Oyente { oyente: retener(oyente), bloque: unsafe { _Block_copy(bloque) } };
-    let (ya, actual) = {
+    let (ya, actual, es_comp) = {
         let mut g = e.estado.lock().unwrap_or_else(|e| e.into_inner());
-        (g.escuchar(valor, o), g.valor)
+        if let Some(cv) = e.valor_compartido() {
+            if cv > g.valor {
+                g.valor = cv;
+            }
+        }
+        (g.escuchar(valor, o), g.valor, e.valor_compartido().is_some())
     };
     if let Some(o) = ya {
         avisar(this, o, actual);
+    } else if es_comp && !e.vigilando.swap(true, Ordering::SeqCst) {
+        let ev_ret = retener(this) as usize;
+        std::thread::spawn(move || {
+            let ev = ev_ret as Id;
+            loop {
+                std::thread::sleep(Duration::from_millis(5));
+                let Some(e) = estado::<Evento>(ev) else { break };
+                let Some(cv) = e.valor_compartido() else { break };
+                let (listos, quedan) = {
+                    let mut g = e.estado.lock().unwrap_or_else(|e| e.into_inner());
+                    let l = if cv > g.valor { g.senalar(cv) } else { Vec::new() };
+                    (l, g.pendientes() > 0)
+                };
+                for (_, o) in listos {
+                    avisar(ev, o, cv);
+                }
+                if !quedan {
+                    e.vigilando.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+            soltar(ev);
+        });
     }
 }
 extern "C-unwind" fn ev_esperar(this: Id, _cmd: Sel, v: u64, ms: u64) -> Bool {
     esperar_valor(this, v, Duration::from_millis(ms)) as Bool
 }
-extern "C-unwind" fn ev_handle(_this: Id, _cmd: Sel) -> Id {
-    registro("newSharedEventHandle: los eventos no se comparten entre procesos (nil)");
-    std::ptr::null_mut()
+extern "C-unwind" fn ev_handle(this: Id, _cmd: Sel) -> Id {
+    let Some(c) = CLASES.get() else { return std::ptr::null_mut() };
+    let Some(e) = estado::<Evento>(this) else { return std::ptr::null_mut() };
+    let actual = e.estado.lock().unwrap_or_else(|e| e.into_inner()).valor;
+    let ruta = {
+        let mut cm = e.compartido.lock().unwrap_or_else(|e| e.into_inner());
+        if cm.is_none() {
+            *cm = MemCompartida::crear(actual);
+        }
+        match cm.as_ref() {
+            Some(m) => m.ruta.clone(),
+            None => return std::ptr::null_mut(),
+        }
+    };
+    crear(&c.handle_evento, HandleEvento { ruta, etiqueta: retener(e.etiqueta) })
+}
+
+extern "C-unwind" fn handle_etiqueta(this: Id, _cmd: Sel) -> Id {
+    estado::<HandleEvento>(this).map(|h| h.etiqueta).unwrap_or(std::ptr::null_mut())
+}
+extern "C-unwind" fn handle_secure_coding(_this: Id, _cmd: Sel) -> Bool {
+    1
+}
+extern "C-unwind" fn handle_encode(this: Id, _cmd: Sel, coder: Id) {
+    let Some(h) = estado::<HandleEvento>(this) else { return };
+    // SAFETY: coder es un NSCoder válido.
+    unsafe {
+        objc::m2::<Id, Id, ()>(coder, "encodeObject:forKey:", objc::nsstring(&h.ruta), objc::nsstring("tahoe.ev.ruta"));
+        if !h.etiqueta.is_null() {
+            objc::m2::<Id, Id, ()>(coder, "encodeObject:forKey:", h.etiqueta, objc::nsstring("tahoe.ev.label"));
+        }
+    }
+}
+extern "C-unwind" fn handle_init_coder(this: Id, _cmd: Sel, coder: Id) -> Id {
+    let Some(c) = CLASES.get() else { return std::ptr::null_mut() };
+    // SAFETY: coder es un NSCoder válido.
+    let (ruta, etiqueta) = unsafe {
+        let nsstr: Id = objc::clase("NSString");
+        let r: Id = objc::m2(coder, "decodeObjectOfClass:forKey:", nsstr, objc::nsstring("tahoe.ev.ruta"));
+        let l: Id = objc::m2(coder, "decodeObjectOfClass:forKey:", nsstr, objc::nsstring("tahoe.ev.label"));
+        (if r.is_null() { String::new() } else { objc::texto(r) }, retener(l))
+    };
+    soltar(this);
+    if ruta.is_empty() {
+        soltar(etiqueta);
+        return std::ptr::null_mut();
+    }
+    crear(&c.handle_evento, HandleEvento { ruta, etiqueta })
 }
 
 /// Antes de enviar un command buffer: sus esperas (con tope, porque el que señala puede ser un command buffer que aún
@@ -606,10 +799,24 @@ pub fn registrar(dispositivo: Class) {
         ("label", cj_etiqueta as Imp, "@@:"),
         ("device", clases::dispositivo as Imp, "@@:"),
     ];
+    let handle: Vec<Metodo> = vec![
+        ("label", handle_etiqueta as Imp, "@@:"),
+        ("encodeWithCoder:", handle_encode as Imp, "v@:@"),
+        ("initWithCoder:", handle_init_coder as Imp, "@@:@"),
+    ];
+    let handle_evento = nueva_clase_hija("MTLSharedEventHandle", "TahoeMTLSharedEventHandle", &["NSSecureCoding", "NSCoding"], &handle);
+    // SAFETY: object_getClass sobre una Class da su metaclase, donde van los métodos de clase (+supportsSecureCoding).
+    unsafe {
+        let meta = objc::object_getClass(handle_evento.cls);
+        if !meta.is_null() {
+            objc::metodo(meta, "supportsSecureCoding", handle_secure_coding as Imp, "c@:");
+        }
+    }
     let _ = CLASES.set(Clases {
         valla: nueva_clase("TahoeMTLFence", &["MTLFence"], &valla),
         evento: nueva_clase("TahoeMTLEvent", &["MTLEvent"], &evento),
         evento_compartido: nueva_clase("TahoeMTLSharedEvent", &["MTLSharedEvent", "MTLEvent"], &compartido),
+        handle_evento,
         conjunto: nueva_clase("TahoeMTLResidencySet", &["MTLResidencySet"], &conjunto),
     });
     let cl = clases::clases();
@@ -621,6 +828,7 @@ pub fn registrar(dispositivo: Class) {
         (dispositivo, "newFence", dev_valla as Imp, "@@:"),
         (dispositivo, "newEvent", dev_evento as Imp, "@@:"),
         (dispositivo, "newSharedEvent", dev_evento_compartido as Imp, "@@:"),
+        (dispositivo, "newSharedEventWithHandle:", dev_evento_con_handle as Imp, "@@:@"),
         (dispositivo, "newResidencySetWithDescriptor:error:", dev_conjunto as Imp, "@@:@^@"),
         (cl.heap.cls, "newBufferWithLength:options:", heap_buffer as Imp, "@@:QQ"),
         (cl.heap.cls, "newBufferWithLength:options:offset:", heap_buffer_off as Imp, "@@:QQQ"),

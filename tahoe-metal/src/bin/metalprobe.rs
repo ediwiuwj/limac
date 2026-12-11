@@ -62,6 +62,11 @@ fn main() {
         if std::env::args().nth(1).as_deref() == Some("msaa") {
             std::process::exit(msaa(d));
         }
+        if std::env::args().nth(1).as_deref() == Some("senalar-handle") {
+            let ruta = std::env::args().nth(2).unwrap_or_default();
+            let val: u64 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            std::process::exit(senalar_handle(d, &ruta, val));
+        }
         std::process::exit(0);
     }
 }
@@ -375,6 +380,50 @@ fn memoria(d: Id) -> i32 {
         objc::m0::<()>(cb3, "commit");
         ver(objc::m0::<u64>(cb3, "status") == 4, "encodeWaitForEvent: con el valor ya puesto");
 
+        // newSharedEventHandle + newSharedEventWithHandle: (mismo proceso y entre procesos con NSSecureCoding)
+        objc::m1::<Id, ()>(ev, "setLabel:", objc::nsstring("ev-comp"));
+        let handle: Id = objc::m0(ev, "newSharedEventHandle");
+        ver(!handle.is_null(), "newSharedEventHandle");
+        if !handle.is_null() {
+            let ev2: Id = objc::m1(d, "newSharedEventWithHandle:", handle);
+            ver(!ev2.is_null() && objc::m0::<u64>(ev2, "signaledValue") == 9, "newSharedEventWithHandle: hereda valor (9)");
+            if !ev2.is_null() {
+                objc::m1::<u64, ()>(ev2, "setSignaledValue:", 15);
+                ver(objc::m0::<u64>(ev, "signaledValue") == 15, "señalar por el handle se ve en el evento original (15)");
+            }
+            let ruta_h = format!("/private/tmp/metalprobe-handle-{}.bin", std::process::id());
+            let mut aerr: Id = std::ptr::null_mut();
+            let data: Id = objc::m3(
+                objc::clase("NSKeyedArchiver"),
+                "archivedDataWithRootObject:requiringSecureCoding:error:",
+                handle,
+                1i8,
+                &mut aerr as *mut Id,
+            );
+            let ok_arch = !data.is_null() && objc::m2::<Id, i8, i8>(data, "writeToFile:atomically:", objc::nsstring(&ruta_h), 1i8) != 0;
+            ver(ok_arch, "NSKeyedArchiver de MTLSharedEventHandle (NSSecureCoding)");
+            if ok_arch {
+                OIDO.store(0, std::sync::atomic::Ordering::SeqCst);
+                objc::m3::<Id, u64, *const Bloque, ()>(ev, "notifyListener:atValue:block:", oyente, 42, &bloque);
+                let exe = std::env::current_exe().unwrap_or_else(|_| "/private/var/tmp/metalprobe".into());
+                let mut hijo = std::process::Command::new(exe)
+                    .args(["senalar-handle", &ruta_h, "42"])
+                    .spawn();
+                let mut ok_esp = false;
+                if let Ok(ref mut h) = hijo {
+                    ok_esp = objc::m2::<u64, u64, i8>(ev, "waitUntilSignaledValue:timeoutMS:", 42, 5000) != 0;
+                    let _ = h.wait();
+                }
+                let t1 = std::time::Instant::now();
+                while OIDO.load(std::sync::atomic::Ordering::SeqCst) == 0 && t1.elapsed().as_millis() < 2000 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = std::fs::remove_file(&ruta_h);
+                ver(ok_esp && objc::m0::<u64>(ev, "signaledValue") == 42, "newSharedEventHandle entre procesos: waitUntilSignaledValue:42");
+                ver(OIDO.load(std::sync::atomic::Ordering::SeqCst) == 42, &format!("oyente entre procesos oye 42 ({})", OIDO.load(std::sync::atomic::Ordering::SeqCst)));
+            }
+        }
+
         // makeAliasable
         objc::m0::<()>(b2, "makeAliasable");
         ver(objc::m0::<i8>(b2, "isAliasable") != 0 && usado(heap) == 1024 + 16384, &format!("makeAliasable libera su sitio ({})", usado(heap)));
@@ -405,6 +454,37 @@ fn memoria(d: Id) -> i32 {
     }
     println!("memoria: {}", if fallos == 0 { "CORRECTO".to_string() } else { format!("{fallos} fallos") });
     if fallos == 0 { 0 } else { 6 }
+}
+
+/// Proceso hijo de prueba: desarchiva un MTLSharedEventHandle y señala el evento compartido.
+fn senalar_handle(d: Id, ruta: &str, val: u64) -> i32 {
+    // SAFETY: d es un MTLDevice; NSData/NSKeyedUnarchiver de Foundation.
+    unsafe {
+        let data: Id = objc::m1(objc::clase("NSData"), "dataWithContentsOfFile:", objc::nsstring(ruta));
+        if data.is_null() {
+            eprintln!("senalar-handle: no pudo leer {ruta}");
+            return 10;
+        }
+        let mut err: Id = std::ptr::null_mut();
+        let h: Id = objc::m3(
+            objc::clase("NSKeyedUnarchiver"),
+            "unarchivedObjectOfClass:fromData:error:",
+            objc::clase("MTLSharedEventHandle"),
+            data,
+            &mut err as *mut Id,
+        );
+        if h.is_null() {
+            eprintln!("senalar-handle: unarchivedObjectOfClass nil");
+            return 11;
+        }
+        let ev: Id = objc::m1(d, "newSharedEventWithHandle:", h);
+        if ev.is_null() {
+            eprintln!("senalar-handle: newSharedEventWithHandle nil");
+            return 12;
+        }
+        objc::m1::<u64, ()>(ev, "setSignaledValue:", val);
+        0
+    }
 }
 
 /// Un cuadro de dos triángulos de (x0, y0) a (x1, y1) en coordenadas normalizadas de Metal (Y hacia arriba) a la

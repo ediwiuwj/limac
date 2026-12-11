@@ -92,10 +92,17 @@ pub type Metodo = (&'static str, Imp, &'static str);
 /// Crea y registra una clase hija de NSObject con esos protocolos y métodos (más dealloc y el registro de lo que no
 /// tiene).
 pub fn nueva_clase(nombre: &str, protocolos: &[&str], metodos: &[Metodo]) -> Clase {
+    nueva_clase_hija("NSObject", nombre, protocolos, metodos)
+}
+
+/// Crea y registra una clase hija de `madre` (o NSObject si no existe) con esos protocolos y métodos.
+pub fn nueva_clase_hija(madre: &str, nombre: &str, protocolos: &[&str], metodos: &[Metodo]) -> Clase {
     let c = std::ffi::CString::new(nombre).unwrap();
-    // SAFETY: clase nueva con NSObject de madre; los métodos llevan sus firmas.
+    // SAFETY: clase nueva con `madre` (o NSObject) de superclase; los métodos llevan sus firmas.
     unsafe {
-        let cls = objc::objc_allocateClassPair(objc::clase("NSObject"), c.as_ptr(), 0);
+        let m = objc::clase(madre);
+        let sup = if m.is_null() { objc::clase("NSObject") } else { m };
+        let cls = objc::objc_allocateClassPair(sup, c.as_ptr(), 0);
         class_addIvar(cls, c"_tahoe".as_ptr(), 8, 3, c"^v".as_ptr());
         for p in protocolos {
             let pc = std::ffi::CString::new(*p).unwrap();
