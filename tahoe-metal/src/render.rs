@@ -103,6 +103,8 @@ pub struct Textura {
     uso: u64,
     almacen: u64,
     purgeable: u64,
+    /// `MTLTextureSwizzleChannels` empaquetado little-endian `[r, g, b, a]` (por omisión `[2, 3, 4, 5]`).
+    swizzle: u32,
     superficie: Id,
     plano: u64,
     /// textura padre si es una vista (`newTextureViewWithPixelFormat:...`), retenida
@@ -134,9 +136,31 @@ fn iosurface(nombre: &std::ffi::CStr) -> *mut c_void {
     unsafe { dlsym(dlopen(c"/System/Library/Frameworks/IOSurface.framework/IOSurface".as_ptr(), 2), nombre.as_ptr()) }
 }
 
+const SWIZZLE_IDENTIDAD: u32 = u32::from_le_bytes([2, 3, 4, 5]);
+
+fn componer_swizzle(padre: u32, hijo: u32) -> u32 {
+    let p = padre.to_le_bytes();
+    let h = hijo.to_le_bytes();
+    let map = |c: u8| match c {
+        0 => 0,
+        1 => 1,
+        2 => p[0],
+        3 => p[1],
+        4 => p[2],
+        5 => p[3],
+        _ => c,
+    };
+    u32::from_le_bytes([map(h[0]), map(h[1]), map(h[2]), map(h[3])])
+}
+
 pub(crate) fn nueva_textura(desc: Id, superficie: Id, plano: u64) -> Id {
     // SAFETY: desc es un MTLTextureDescriptor (propiedades del protocolo).
-    let (tipo, formato, mut ancho, mut alto, prof, niveles, capas, muestras, uso, almacen): (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) = unsafe {
+    let (tipo, formato, mut ancho, mut alto, prof, niveles, capas, muestras, uso, almacen, swizzle): (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u32) = unsafe {
+        let swz = if objc::m1::<Sel, objc::Bool>(desc, "respondsToSelector:", objc::sel("swizzle")) != 0 {
+            objc::m0::<u32>(desc, "swizzle")
+        } else {
+            SWIZZLE_IDENTIDAD
+        };
         (
             objc::m0(desc, "textureType"),
             objc::m0(desc, "pixelFormat"),
@@ -148,6 +172,7 @@ pub(crate) fn nueva_textura(desc: Id, superficie: Id, plano: u64) -> Id {
             objc::m0(desc, "sampleCount"),
             objc::m0(desc, "usage"),
             objc::m0(desc, "storageMode"),
+            swz,
         )
     };
     let mut ruta = String::new();
@@ -195,28 +220,29 @@ pub(crate) fn nueva_textura(desc: Id, superficie: Id, plano: u64) -> Id {
     }
     let id = nuevo_id();
     let mut e = Escritor::default();
-    e.u32(id).u32(tipo as u32).u32(formato as u32).u32(ancho as u32).u32(alto as u32).u32(prof.max(1) as u32).u32(niveles.max(1) as u32).u32(capas.max(1) as u32).u32(uso as u32).texto(&ruta).u64(bpr).u32(muestras.max(1) as u32).u64(off);
+    e.u32(id).u32(tipo as u32).u32(formato as u32).u32(ancho as u32).u32(alto as u32).u32(prof.max(1) as u32).u32(niveles.max(1) as u32).u32(capas.max(1) as u32).u32(uso as u32).texto(&ruta).u64(bpr).u32(muestras.max(1) as u32).u64(off).u32(swizzle);
     if let Err(er) = pedir(tipo::TEXTURA, &e.0) {
         registro(&format!("textura {ancho}x{alto} formato {formato}: {er}"));
         return std::ptr::null_mut();
     }
     let superficie = retener(superficie);
-    let t = Textura { id, tipo, formato, ancho, alto, prof: prof.max(1), niveles: niveles.max(1), capas: capas.max(1), muestras: muestras.max(1), uso, almacen, purgeable: 2, superficie, plano, padre: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), en_heap: None };
+    let t = Textura { id, tipo, formato, ancho, alto, prof: prof.max(1), niveles: niveles.max(1), capas: capas.max(1), muestras: muestras.max(1), uso, almacen, purgeable: 2, swizzle, superficie, plano, padre: std::ptr::null_mut(), etiqueta: std::ptr::null_mut(), en_heap: None };
     crate::memoria::contar(tam_estimado(&t));
     crear(&clases_render().textura, t)
 }
 
-fn nueva_textura_vista(this: Id, formato: u64, tipo: u64, niveles: clases::NSRange, capas: clases::NSRange) -> Id {
+fn nueva_textura_vista(this: Id, formato: u64, tipo: u64, niveles: clases::NSRange, capas: clases::NSRange, swizzle_rel: u32) -> Id {
     let Some(orig) = estado::<Textura>(this) else { return std::ptr::null_mut() };
-    let (padre_id, orig_ancho, orig_alto, orig_prof, orig_muestras, orig_uso, orig_almacen, orig_sup, orig_plano) =
-        (orig.id, orig.ancho, orig.alto, orig.prof, orig.muestras, orig.uso, orig.almacen, orig.superficie, orig.plano);
+    let (padre_id, orig_ancho, orig_alto, orig_prof, orig_muestras, orig_uso, orig_almacen, orig_sup, orig_plano, orig_swizzle) =
+        (orig.id, orig.ancho, orig.alto, orig.prof, orig.muestras, orig.uso, orig.almacen, orig.superficie, orig.plano, orig.swizzle);
+    let swizzle = componer_swizzle(orig_swizzle, swizzle_rel);
     let n0 = niveles.loc.min(orig.niveles.saturating_sub(1));
     let nv = niveles.len.max(1).min(orig.niveles.saturating_sub(n0)).max(1);
     let c0 = capas.loc.min(orig.capas.saturating_sub(1));
     let cp = capas.len.max(1).min(orig.capas.saturating_sub(c0)).max(1);
     let id = nuevo_id();
     let mut e = Escritor::default();
-    e.u32(id).u32(padre_id).u32(tipo as u32).u32(formato as u32).u32(n0 as u32).u32(nv as u32).u32(c0 as u32).u32(cp as u32);
+    e.u32(id).u32(padre_id).u32(tipo as u32).u32(formato as u32).u32(n0 as u32).u32(nv as u32).u32(c0 as u32).u32(cp as u32).u32(swizzle);
     if let Err(er) = pedir(tipo::TEXTURA_VISTA, &e.0) {
         registro(&format!("vista de textura {padre_id} formato {formato}: {er}"));
         return std::ptr::null_mut();
@@ -234,6 +260,7 @@ fn nueva_textura_vista(this: Id, formato: u64, tipo: u64, niveles: clases::NSRan
         uso: orig_uso,
         almacen: orig_almacen,
         purgeable: 2,
+        swizzle,
         superficie: retener(orig_sup),
         plano: orig_plano,
         padre: retener(this),
@@ -246,11 +273,19 @@ fn nueva_textura_vista(this: Id, formato: u64, tipo: u64, niveles: clases::NSRan
 extern "C-unwind" fn tex_vista_fmt(this: Id, _cmd: Sel, formato: u64) -> Id {
     let Some(t) = estado::<Textura>(this) else { return std::ptr::null_mut() };
     let (tipo, nv, cp) = (t.tipo, t.niveles, t.capas);
-    nueva_textura_vista(this, formato, tipo, clases::NSRange { loc: 0, len: nv }, clases::NSRange { loc: 0, len: cp })
+    nueva_textura_vista(this, formato, tipo, clases::NSRange { loc: 0, len: nv }, clases::NSRange { loc: 0, len: cp }, SWIZZLE_IDENTIDAD)
 }
 
 extern "C-unwind" fn tex_vista_rango(this: Id, _cmd: Sel, formato: u64, tipo: u64, niveles: clases::NSRange, capas: clases::NSRange) -> Id {
-    nueva_textura_vista(this, formato, tipo, niveles, capas)
+    nueva_textura_vista(this, formato, tipo, niveles, capas, SWIZZLE_IDENTIDAD)
+}
+
+extern "C-unwind" fn tex_vista_swizzle(this: Id, _cmd: Sel, formato: u64, tipo: u64, niveles: clases::NSRange, capas: clases::NSRange, swizzle: u32) -> Id {
+    nueva_textura_vista(this, formato, tipo, niveles, capas, swizzle)
+}
+
+extern "C-unwind" fn tex_swizzle(this: Id, _cmd: Sel) -> u32 {
+    estado::<Textura>(this).map(|t| t.swizzle).unwrap_or(SWIZZLE_IDENTIDAD)
 }
 
 extern "C-unwind" fn tex_padre(this: Id, _cmd: Sel) -> Id {
@@ -1264,9 +1299,11 @@ pub fn registrar(dispositivo: Class) {
         ("didModifyData", clases::nada as Imp, "v@:"),
         ("setResponsibleProcess:", clases::nada_u as Imp, "v@:i"),
         ("iosurfacePlane", tex_plano as Imp, "Q@:"),
+        ("swizzle", tex_swizzle as Imp, "{?=CCCC}@:"),
         ("parentTexture", tex_padre as Imp, "@@:"),
         ("newTextureViewWithPixelFormat:", tex_vista_fmt as Imp, "@@:Q"),
         ("newTextureViewWithPixelFormat:textureType:levels:slices:", tex_vista_rango as Imp, "@@:QQ{_NSRange=QQ}{_NSRange=QQ}"),
+        ("newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:", tex_vista_swizzle as Imp, "@@:QQ{_NSRange=QQ}{_NSRange=QQ}{?=CCCC}"),
         ("buffer", tex_nil as Imp, "@@:"),
         ("rootResource", tex_nil as Imp, "@@:"),
         ("isFramebufferOnly", tex_no as Imp, "c@:"),

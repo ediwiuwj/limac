@@ -452,11 +452,13 @@ impl Cliente {
                 let (sup, bpr) = (l.texto()?, l.u64()?);
                 let muestras = if l.quedan() >= 4 { l.u32()?.max(1) } else { 1 };
                 let off = if l.quedan() >= 8 { l.u64()? } else { 0 };
-                self.textura(id, t, f, w, h, d.max(1), nv.max(1), cp.max(1), muestras, &sup, bpr, off).map_err(io)?;
+                let swizzle = if l.quedan() >= 4 { l.u32()? } else { formatos::SWIZZLE_IDENTIDAD };
+                self.textura(id, t, f, w, h, d.max(1), nv.max(1), cp.max(1), muestras, &sup, bpr, off, swizzle).map_err(io)?;
             }
             tipo::TEXTURA_VISTA => {
                 let (id, padre, tipo, fmt, n0, nv, c0, cp) = (l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?, l.u32()?);
-                self.textura_vista(id, padre, tipo, fmt, n0, nv, c0, cp).map_err(io)?;
+                let swizzle = if l.quedan() >= 4 { l.u32()? } else { formatos::SWIZZLE_IDENTIDAD };
+                self.textura_vista(id, padre, tipo, fmt, n0, nv, c0, cp, swizzle).map_err(io)?;
             }
             tipo::TEXTURA_SUBIR | tipo::TEXTURA_BAJAR => {
                 let id = l.u32()?;
@@ -622,16 +624,15 @@ impl Cliente {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn textura(&mut self, id: u32, tipo: u32, fmt: u32, w: u32, h: u32, prof: u32, niveles: u32, capas: u32, muestras: u32, sup: &str, bpr: u64, off: u64) -> Res<()> {
+    fn textura(&mut self, id: u32, tipo: u32, fmt: u32, w: u32, h: u32, prof: u32, niveles: u32, capas: u32, muestras: u32, sup: &str, bpr: u64, off: u64, swizzle: u32) -> Res<()> {
         let forma = formatos::forma(tipo).ok_or_else(|| format!("MTLTextureType {tipo} sin soporte"))?;
         let (vf, _) = formatos::pixel(fmt).ok_or_else(|| format!("MTLPixelFormat {fmt} sin soporte"))?;
         let m = self.motor.lock().unwrap();
         // MTLTextureType2DMultisample (4) y 2DMultisampleArray (8): las muestras que diga el descriptor
         let muestras = if matches!(tipo, 4 | 8) { muestras } else { 1 };
         let mut t = m.textura_muestras(forma, w, h, prof, capas, niveles, muestras, vf)?;
-        if fmt == 1 {
-            // A8Unorm: Metal lo muestrea como (0, 0, 0, a); el texto de CoreAnimation lee `.a`.
-            m.muestrear_como_alfa(&mut t)?;
+        if let Some(c) = formatos::swizzle_componentes(swizzle, fmt) {
+            m.aplicar_swizzle(&mut t, forma, c)?;
         }
         let sup_info = if sup.is_empty() { None } else { Some((sup.to_string(), bpr, off)) };
         let superficie = if sup.is_empty() {
@@ -648,13 +649,13 @@ impl Cliente {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn textura_vista(&mut self, id: u32, padre: u32, tipo: u32, fmt: u32, nivel0: u32, niveles: u32, capa0: u32, capas: u32) -> Res<()> {
+    fn textura_vista(&mut self, id: u32, padre: u32, tipo: u32, fmt: u32, nivel0: u32, niveles: u32, capa0: u32, capas: u32, swizzle: u32) -> Res<()> {
         let forma = formatos::forma(tipo).ok_or_else(|| format!("MTLTextureType {tipo} sin soporte"))?;
         let (vf, _) = formatos::pixel(fmt).ok_or_else(|| format!("MTLPixelFormat {fmt} sin soporte"))?;
         let orig = self.texturas.get(&padre).ok_or_else(|| format!("textura padre {padre} desconocida"))?;
         let sup_info = orig.sup_info.clone();
         let m = self.motor.lock().unwrap();
-        let t = m.vista_textura(&orig.t, forma, vf, nivel0, niveles, capa0, capas, fmt == 1)?;
+        let t = m.vista_textura(&orig.t, forma, vf, nivel0, niveles, capa0, capas, formatos::swizzle_componentes(swizzle, fmt))?;
         let superficie = if let Some((ref ruta, bpr, off)) = sup_info {
             let (ptr, len) = proyectar(ruta, None)?;
             // SAFETY: proyección de len bytes que vive lo que la vista.

@@ -233,6 +233,42 @@ pub fn aspecto(f: vk::Format) -> vk::ImageAspectFlags {
     }
 }
 
+/// Swizzle identidad de Metal (`[Red=2, Green=3, Blue=4, Alpha=5]` en little-endian).
+pub const SWIZZLE_IDENTIDAD: u32 = u32::from_le_bytes([2, 3, 4, 5]);
+
+/// `MTLTextureSwizzleChannels` → `vk::ComponentMapping` para la vista de muestreo.
+/// Devuelve `None` si coincide con la identidad de Vulkan (no hace falta una segunda `VkImageView`).
+/// Para `A8Unorm` (`mtl_fmt == 1`), Metal almacena el único canal como alfa `(0, 0, 0, a)`, pero en
+/// Vulkan vive en `R8_UNORM` (canal `R`), así que `Alpha (5)` se mapea a `R` y `R/G/B` a `ZERO`.
+pub fn swizzle_componentes(swizzle: u32, mtl_fmt: u32) -> Option<vk::ComponentMapping> {
+    let [r, g, b, a] = swizzle.to_le_bytes();
+    let es_alfa = mtl_fmt == 1;
+    if !es_alfa && swizzle == SWIZZLE_IDENTIDAD {
+        return None;
+    }
+    let comp = |c: u8| {
+        if es_alfa {
+            match c {
+                0 => vk::ComponentSwizzle::ZERO,
+                1 => vk::ComponentSwizzle::ONE,
+                5 => vk::ComponentSwizzle::R,
+                _ => vk::ComponentSwizzle::ZERO,
+            }
+        } else {
+            match c {
+                0 => vk::ComponentSwizzle::ZERO,
+                1 => vk::ComponentSwizzle::ONE,
+                2 => vk::ComponentSwizzle::R,
+                3 => vk::ComponentSwizzle::G,
+                4 => vk::ComponentSwizzle::B,
+                5 => vk::ComponentSwizzle::A,
+                _ => vk::ComponentSwizzle::IDENTITY,
+            }
+        }
+    };
+    Some(vk::ComponentMapping { r: comp(r), g: comp(g), b: comp(b), a: comp(a) })
+}
+
 /// Estado de un sampler constante del shader (`constexpr sampler` de MSL), ya en términos de Vulkan.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplerConstante {
@@ -408,5 +444,20 @@ mod pruebas_sampler {
         assert_eq!(s.direccion[0], vk::SamplerAddressMode::CLAMP_TO_EDGE);
         assert_eq!(s.mag, vk::Filter::LINEAR);
         assert_eq!(d.len(), 3);
+    }
+
+    #[test]
+    fn swizzle_identidad_y_la8() {
+        assert!(swizzle_componentes(SWIZZLE_IDENTIDAD, 80).is_none());
+        // RG8Unorm con swizzle (R, R, R, G) — luminancia + alfa (p. ej. máscara del ícono de App Store)
+        let la = u32::from_le_bytes([2, 2, 2, 3]);
+        let m = swizzle_componentes(la, 30).unwrap();
+        assert_eq!((m.r, m.g, m.b, m.a), (vk::ComponentSwizzle::R, vk::ComponentSwizzle::R, vk::ComponentSwizzle::R, vk::ComponentSwizzle::G));
+        // A8Unorm por omisión → (0, 0, 0, R)
+        let a8 = swizzle_componentes(SWIZZLE_IDENTIDAD, 1).unwrap();
+        assert_eq!((a8.r, a8.g, a8.b, a8.a), (vk::ComponentSwizzle::ZERO, vk::ComponentSwizzle::ZERO, vk::ComponentSwizzle::ZERO, vk::ComponentSwizzle::R));
+        // A8Unorm con swizzle (A, A, A, 1) → (R, R, R, 1)
+        let a8_rep = swizzle_componentes(u32::from_le_bytes([5, 5, 5, 1]), 1).unwrap();
+        assert_eq!((a8_rep.r, a8_rep.g, a8_rep.b, a8_rep.a), (vk::ComponentSwizzle::R, vk::ComponentSwizzle::R, vk::ComponentSwizzle::R, vk::ComponentSwizzle::ONE));
     }
 }

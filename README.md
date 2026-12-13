@@ -19,9 +19,9 @@ Run **real Apple macOS 26 (Tahoe) x86_64 binaries** natively on Linux — **no V
 **LiMac** (**Li**nux + **Mac**OS) pairs a **100% Rust** userspace compatibility layer (`tahoe-run`, powered by Linux `PR_SET_SYSCALL_USER_DISPATCH` ≥ 5.11) with a **unified Neovim-style CLI/TUI (`limac`, bilingual EN/ES)**. It loads Apple's real `dyld`, maps the 5.5 GB `dyld_shared_cache_x86_64h`, boots Apple's real `launchd` as PID 1 inside Linux namespaces, runs **Apple Command Line Tools (`clang`/`clang++` 21, `swiftc` 6.3.3, `python3`, `git`, `make`)**, brings up live networking & DNS (`curl https://example.com` → `HTTP/2 200`), bridges Linux into `/Volumes/Linux` via IOKit, translates Metal 2 AIR shaders to Vulkan SPIR-V (`tahoe-gpu` / `tahoe-metal`), and boots **real macOS 26.7.3 Aqua GUI sessions (`WindowServer` → `loginwindow` → `Dock` & `Finder`)**.
 
 <p align="center">
-  <img src="docs/capturas/2026-12-07-desktop-macos26.png" alt="Real macOS 26.7.3 Tahoe Desktop with Liquid Glass Dock, menu bar, and native AppKit dialog running on Linux without a VM" width="820" />
+  <img src="docs/capturas/2026-12-13-desktop-metal-vulkan.png" alt="Real macOS 26.7.3 Tahoe Desktop rendered via Metal 2 on Vulkan with Lake Tahoe HD wallpaper, full left/right menu bar, and 19/19 Liquid Glass Dock icons running natively on Linux without a VM" width="820" />
   <br />
-  <em>Real macOS 26.7.3 (25G342) Aqua session (<code>gui/501</code>, 111 active services: <code>WindowServer</code>, <code>loginwindow</code>, <code>Dock</code>, <code>Finder</code>, <code>SystemUIServer</code>, <code>WallpaperAgent</code>) running natively on Linux without a VM.</em>
+  <em>Real macOS 26.7.3 (25G342) Aqua desktop rendered via Metal 2 on Vulkan (<code>TAHOE_METAL</code>, <code>llvmpipe</code>; <code>gui/501</code>, 110 active services: <code>WindowServer</code>, <code>loginwindow</code>, <code>Dock</code>, <code>Finder</code>, <code>SystemUIServer</code>, <code>WallpaperAgent</code>, <code>ControlCenter</code>) running natively on Linux without a VM.</em>
 </p>
 
 ---
@@ -166,26 +166,32 @@ export LIMAC_ROOT=/path/to/macos26
 
 ---
 
-## Graphical Milestone (Live macOS 26 Login & Full Desktop on Linux)
+## Graphical Milestone (Live macOS 26 Metal-on-Vulkan Login & Full Desktop on Linux)
 
-The long-term goal is a full graphical macOS desktop inside a Linux window with Metal-on-Vulkan compositing. On macOS 26.7.3 (`25G342`) in CPU mode, `WindowServer`, `loginwindow`, and `SecurityAgent` render the **macOS 26 Tahoe login screen** on the emulated `1280×800` framebuffer, accept live HID keyboard and mouse input (`tools/tahoe-view` / `tools/diag/entrada.py`), and complete the full Aqua login handoff into **`gui/501`** (**111 active services**) with **`Dock`**, **`Finder`**, **`SystemUIServer`**, and **`WallpaperAgent`** running simultaneously — rendering the top menu bar, native AppKit dialog windows, and the full-color **macOS 26 Liquid Glass Dock** (see [`validacion_escritorio.out`](tools/colab/logs/validacion_escritorio.out)):
+On macOS 26.7.3 (`25G342`) under **`TAHOE_METAL`** (Metal 2 AIR → Vulkan SPIR-V on `llvmpipe`, `IOPresentment` compositing), `WindowServer`, `loginwindow`, and `SecurityAgent` render the **HD Lake Tahoe lock screen** with the Liquid Glass clock on the emulated `1280×800` framebuffer, accept live HID keyboard and mouse input (`tools/tahoe-view` / `tools/diag/entrada.py`), and complete the full Aqua login handoff into **`gui/501`** (**110 active services**) with **`Dock`**, **`Finder`**, **`SystemUIServer`**, **`WallpaperAgent`**, and **`ControlCenter`** alive simultaneously — rendering the HD Lake Tahoe wallpaper, both sides of the top menu bar (`Finder` menus + Wi-Fi, battery, Control Center, and live clock), and all **19/19 full-color macOS 26 Liquid Glass Dock icons** (`0` dialogs, `0` graphical aborts, `0` unimplemented Metal selectors, `0` `tahoe-gpu` errors, `0.0 MB` `/dev/shm` leaks):
 
-![macOS 26 Tahoe Desktop with Liquid Glass Dock, menu bar, and native AppKit dialog running on Linux via LiMac](docs/capturas/2026-12-07-desktop-macos26.png)
+![Real macOS 26.7.3 Tahoe Desktop rendered via Metal 2 on Vulkan with HD Lake Tahoe wallpaper, full menu bar, and 19/19 Liquid Glass Dock icons on Linux](docs/capturas/2026-12-13-desktop-metal-vulkan.png)
 
-![Full-color macOS 26 Tahoe Liquid Glass Dock running natively on Linux](docs/capturas/2026-12-07-dock-liquid-glass.png)
+![Zoomed full-color macOS 26.7.3 Liquid Glass Dock (19/19 icons, including App Store) rendered via Metal 2 on Vulkan on Linux](docs/capturas/2026-12-13-dock-metal-liquid-glass.png)
 
-![macOS 26 Tahoe login screen rendered natively on Linux via LiMac](docs/capturas/2026-12-06-login-macos26.png)
+![HD Lake Tahoe macOS 26.7.3 lock screen with Liquid Glass clock rendered via Metal 2 on Vulkan on Linux](docs/capturas/2026-12-13-login-metal-macos26.png)
+
+<details>
+<summary>Earlier CPU-mode desktop &amp; historical screenshots (Oct–Dec 2026)</summary>
+
+![macOS 26 Tahoe Desktop in CPU mode with Liquid Glass Dock, menu bar, and native AppKit dialog](docs/capturas/2026-12-07-desktop-macos26.png)
+
+![Full-color macOS 26 Tahoe Liquid Glass Dock in CPU mode](docs/capturas/2026-12-07-dock-liquid-glass.png)
+
+![macOS 26 Tahoe login screen in CPU mode](docs/capturas/2026-12-06-login-macos26.png)
 
 ![Interactive password entry on macOS 26 login screen via emulated HID keyboard and mouse](docs/capturas/2026-12-06-login-password-hid.png)
 
-<details>
-<summary>First historical screenshot (Oct 11, 2026 — first cursor drawn by WindowServer)</summary>
-
-![First image: macOS 26 cursor drawn by WindowServer on the emulated framebuffer](docs/capturas/2026-10-11-primer-cursor.png)
+![First image (Oct 11, 2026): macOS 26 cursor drawn by WindowServer on the emulated framebuffer](docs/capturas/2026-10-11-primer-cursor.png)
 
 </details>
 
-*`IOPresentment` Metal-on-Vulkan compositing in `WindowServer` is active with `TAHOE_METAL` (`0` `sin implementar` selectors in `tahoe-metal` on full 26.7.3, keeping the CPU desktop path intact when disabled). Next graphical milestone: full Metal 2 feature coverage — unaligned storage buffer offsets & `MTL_VISIBLE_FN_REF` — ([Issue #17](https://github.com/ediwiuwj/limac/issues/17)) and native `screencapture` TCC support. See [`docs/pendientes.md`](docs/pendientes.md).*
+*Metal 2 on Vulkan ([Issue #17](https://github.com/ediwiuwj/limac/issues/17)) is validated end-to-end on macOS 26.7.3 (`tahoe-run/nucleo` `196/196`, `tahoe-gpu` `14/14`, `spirv-val` QuartzCore `164/164` & SkyLight `31/31`, `MTLTextureSwizzleChannels` for `19/19` Dock icons), while keeping the CPU fallback path intact when `TAHOE_METAL` is disabled. See [`docs/pendientes.md`](docs/pendientes.md) for remaining Metal 3 / `air.imageblock` and `screencapture` TCC items.*
 
 ---
 

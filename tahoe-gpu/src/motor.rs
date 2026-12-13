@@ -402,27 +402,25 @@ impl Motor {
         }
     }
 
-    /// `A8Unorm`: en Metal se muestrea como `(0, 0, 0, a)`, pero en Vulkan vive en `R8_UNORM`. Crea una vista de
-    /// muestreo con swizzle `(0, 0, 0, R)` dejando `vista` intacta para escrituras/adjuntos.
-    pub fn muestrear_como_alfa(&self, t: &mut Textura) -> Res<()> {
+    /// Crea una vista de muestreo con el `ComponentMapping` dado (swizzle de `MTLTextureDescriptor` o `A8Unorm`),
+    /// dejando `vista` con identidad intacta para escrituras (`STORAGE_IMAGE`) y adjuntos de render.
+    pub fn aplicar_swizzle(&self, t: &mut Textura, forma: Forma, c: vk::ComponentMapping) -> Res<()> {
         if t.vista_muestreo != t.vista {
             return Ok(());
         }
-        let vista_t = match (t.prof > 1, t.capas > 1) {
-            (true, _) => vk::ImageViewType::TYPE_3D,
-            (false, true) => vk::ImageViewType::TYPE_2D_ARRAY,
-            _ => vk::ImageViewType::TYPE_2D,
+        let vista_t = match forma {
+            Forma::D1 => vk::ImageViewType::TYPE_1D,
+            Forma::D1Array => vk::ImageViewType::TYPE_1D_ARRAY,
+            Forma::D2 => vk::ImageViewType::TYPE_2D,
+            Forma::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
+            Forma::D3 => vk::ImageViewType::TYPE_3D,
+            Forma::Cubo => vk::ImageViewType::CUBE,
+            Forma::CuboArray => vk::ImageViewType::CUBE_ARRAY,
         };
         let sr = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .aspect_mask(crate::formatos::aspecto(t.formato))
             .level_count(t.niveles)
             .layer_count(t.capas);
-        let c = vk::ComponentMapping {
-            r: vk::ComponentSwizzle::ZERO,
-            g: vk::ComponentSwizzle::ZERO,
-            b: vk::ComponentSwizzle::ZERO,
-            a: vk::ComponentSwizzle::R,
-        };
         // SAFETY: `t.image` es una imagen viva de este dispositivo.
         t.vista_muestreo = unsafe {
             self.gpu.device.create_image_view(
@@ -435,9 +433,9 @@ impl Motor {
     }
 
     /// Vista sobre la misma `vk::Image` de otra textura (newTextureViewWithPixelFormat:...), con distinto formato,
-    /// tipo o subrango de niveles/capas. No es dueña de `image` ni de `mem`.
+    /// tipo, subrango de niveles/capas o swizzle. No es dueña de `image` ni de `mem`.
     #[allow(clippy::too_many_arguments)]
-    pub fn vista_textura(&self, orig: &Textura, forma: Forma, formato: vk::Format, nivel0: u32, niveles: u32, capa0: u32, capas: u32, como_alfa: bool) -> Res<Textura> {
+    pub fn vista_textura(&self, orig: &Textura, forma: Forma, formato: vk::Format, nivel0: u32, niveles: u32, capa0: u32, capas: u32, swizzle: Option<vk::ComponentMapping>) -> Res<Textura> {
         let bpp = crate::formatos::bytes_de(formato).unwrap_or(orig.bpp);
         let vista_t = match forma {
             Forma::D1 => vk::ImageViewType::TYPE_1D,
@@ -467,20 +465,14 @@ impl Motor {
             )
         }
         .map_err(err("vkCreateImageView(vista)"))?;
-        let vista_muestreo = if como_alfa {
-            let c = vk::ComponentMapping {
-                r: vk::ComponentSwizzle::ZERO,
-                g: vk::ComponentSwizzle::ZERO,
-                b: vk::ComponentSwizzle::ZERO,
-                a: vk::ComponentSwizzle::R,
-            };
+        let vista_muestreo = if let Some(c) = swizzle {
             unsafe {
                 self.gpu.device.create_image_view(
                     &vk::ImageViewCreateInfo::default().image(orig.image).view_type(vista_t).format(formato).components(c).subresource_range(sr),
                     None,
                 )
             }
-            .map_err(err("vkCreateImageView(vista alfa)"))?
+            .map_err(err("vkCreateImageView(vista swizzle)"))?
         } else {
             vista
         };
