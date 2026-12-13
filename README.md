@@ -11,7 +11,7 @@
   <a href="https://github.com/ediwiuwj/limac/actions/workflows/limac-cli.yml"><img src="https://img.shields.io/github/actions/workflow/status/ediwiuwj/limac/limac-cli.yml?branch=main&label=LiMac%20CLI%2FTUI&color=FFB300&labelColor=111111" alt="LiMac CLI/TUI (Rust)" /></a>
   <a href="https://github.com/ediwiuwj/limac/actions/workflows/metal2vulkan.yml"><img src="https://img.shields.io/github/actions/workflow/status/ediwiuwj/limac/metal2vulkan.yml?branch=main&label=Metal2Vulkan&color=FFB300&labelColor=111111" alt="Metal2Vulkan &amp; Emulator Integration" /></a>
   <a href="tahoe-run/nucleo"><img src="https://img.shields.io/badge/Emulator-100%25%20Rust-FFB300?labelColor=111111" alt="Emulator: 100% Rust" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-9E6600?labelColor=111111" alt="License: MIT" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-9E6600?labelColor=111111" alt="License: GPL-3.0" /></a>
 </p>
 
 Run **real Apple macOS 26 (Tahoe) x86_64 binaries** natively on Linux — **no VM, no kernel module, no XNU kernel**.
@@ -199,7 +199,7 @@ On macOS 26.7.3 (`25G342`) under **`TAHOE_METAL`** (Metal 2 AIR → Vulkan SPIR-
 
 Contributions, bug reports, and test logs on different Linux distros and GPUs are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening an issue or pull request.
 
-License: **MIT** for all original code in this repository ([`LICENSE`](LICENSE)). [Darling](https://github.com/darlinghq/darling) is used strictly as a reference.
+License: **GNU GPL v3.0** for the `LinTosh-Metal` branch ([`LICENSE`](LICENSE); `main` and `work` remain **MIT**). [Darling](https://github.com/darlinghq/darling) is used strictly as a reference.
 
 ---
 

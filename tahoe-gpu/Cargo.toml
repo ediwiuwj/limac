@@ -3,7 +3,7 @@ name = "tahoe-gpu"
 version = "0.1.0"
 edition = "2021"
 description = "La GPU del PC para el macOS de tahoe-run: Metal sobre Vulkan (lado Linux)"
-license = "MIT"
+license = "GPL-3.0-only"
 
 [features]
 default = []
