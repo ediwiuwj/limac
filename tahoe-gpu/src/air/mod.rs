@@ -51,6 +51,457 @@ pub fn enlazar_externas(m: &mut Module, enlazadas: &[(String, Module)]) -> Resul
     }
 }
 
+/// Nodo de un grafo `MTLFunctionStitchingGraph` ya en orden topológico.
+pub struct NodoStitched {
+    /// `0` = `FunctionNode`, `1` = `EarlyReturnNode`.
+    pub tipo: u32,
+    pub nombre: String,
+    /// Cada argumento: `(clase, a, b, c)` (0=InputNode, 1=Node, 2=BufferAddr, 3=Texture, 4=Sampler, 5=ThreadPosInGrid).
+    pub args: Vec<(u32, u32, u32, u32)>,
+}
+
+/// Grafo `MTLFunctionStitchingGraph` / `MTLFunctionStitchingGraphSPI` para sintetizar una función o kernel AIR.
+pub struct GrafoStitched {
+    pub nombre: String,
+    pub es_kernel: bool,
+    pub nodos: Vec<NodoStitched>,
+}
+
+fn asegurar_tipo(m: &mut Module, t: Type) -> ir::TypeId {
+    m.types.iter().position(|x| *x == t).unwrap_or_else(|| {
+        m.types.push(t);
+        m.types.len() - 1
+    })
+}
+
+/// Comparación estructural de tipos AIR (ignora nombres de structs al comparar campos SROA).
+fn tipo_equiv_stitched(m: &Module, a: ir::TypeId, b: ir::TypeId) -> bool {
+    if a == b {
+        return true;
+    }
+    match (&m.types[a], &m.types[b]) {
+        (Type::Struct { elems: ea, .. }, Type::Struct { elems: eb, .. }) => {
+            ea.len() == eb.len() && ea.iter().zip(eb.iter()).all(|(&x, &y)| tipo_equiv_stitched(m, x, y))
+        }
+        (ta, tb) => ta == tb,
+    }
+}
+
+/// Avanza el cursor `pi` sobre `params` según si `v_ty` coincide con `params[pi]` o es un `Struct` aplanado (SROA).
+fn avanzar_params_stitched(m: &Module, v_ty: ir::TypeId, params: &[ir::TypeId], pi: &mut usize) {
+    if *pi < params.len() && tipo_equiv_stitched(m, v_ty, params[*pi]) {
+        *pi += 1;
+        return;
+    }
+    if let Type::Struct { elems, .. } = &m.types[v_ty] {
+        if !elems.is_empty() {
+            for &ety in elems {
+                avanzar_params_stitched(m, ety, params, pi);
+            }
+            return;
+        }
+    }
+    *pi += 1;
+}
+
+/// Emite `ExtractVal` recursivamente cuando un argumento `Struct` de un nodo stitched se pasa aplanado en `params`.
+#[allow(clippy::too_many_arguments)]
+fn aplanar_valor_stitched(
+    m: &Module,
+    values: &mut Vec<ir::Value>,
+    blocks: &mut [ir::BasicBlock],
+    cur_bb: usize,
+    v: ir::ValueId,
+    params: &[ir::TypeId],
+    pi: &mut usize,
+    out: &mut Vec<ir::ValueId>,
+) {
+    let v_ty = values[v].ty;
+    if *pi < params.len() && tipo_equiv_stitched(m, v_ty, params[*pi]) {
+        out.push(v);
+        *pi += 1;
+        return;
+    }
+    if let Type::Struct { elems, .. } = m.types[v_ty].clone() {
+        if !elems.is_empty() {
+            for (fi, ety) in elems.into_iter().enumerate() {
+                let ev = values.len();
+                let pos = blocks[cur_bb].insts.len();
+                values.push(ir::Value { ty: ety, kind: ValueKind::Inst(cur_bb, pos) });
+                blocks[cur_bb].insts.push(ir::Instr {
+                    inst: ir::Inst::ExtractVal { v, idx: vec![fi as u32] },
+                    ty: ety,
+                    val: Some(ev),
+                });
+                aplanar_valor_stitched(m, values, blocks, cur_bb, ev, params, pi, out);
+            }
+            return;
+        }
+    }
+    out.push(v);
+    *pi += 1;
+}
+
+/// Construye un `ir::Module` que define la función o kernel `grafo.nombre` enlazando los módulos de `fuentes`
+/// y emitiendo las llamadas y `EarlyReturnNode`s en orden topológico.
+pub fn construir_stitched(grafo: &GrafoStitched, fuentes: &std::collections::HashMap<String, Module>) -> Result<Module, String> {
+    if grafo.nodos.is_empty() {
+        return Err(format!("grafo stitched «{}» sin nodos", grafo.nombre));
+    }
+    let mut usados: Vec<&str> = Vec::new();
+    for n in &grafo.nodos {
+        if n.tipo == 0 && !usados.contains(&n.nombre.as_str()) {
+            usados.push(&n.nombre);
+        }
+    }
+    if usados.is_empty() {
+        return Err(format!("grafo stitched «{}» sin llamadas", grafo.nombre));
+    }
+    let primero = fuentes.get(usados[0]).ok_or_else(|| format!("función stitchable «{}» no encontrada", usados[0]))?;
+    let mut m = primero.clone();
+    let vacio = std::collections::HashMap::new();
+    for &u in &usados[1..] {
+        let otro = fuentes.get(u).ok_or_else(|| format!("función stitchable «{u}» no encontrada"))?;
+        let _ = m.enlazar(otro, &vacio);
+    }
+    // Resolver cada FunctionNode: Some((fn_idx, val_id, fn_ty_id, ret_ty, params))
+    let mut callees: Vec<Option<(usize, ir::ValueId, ir::TypeId, ir::TypeId, Vec<ir::TypeId>)>> = Vec::with_capacity(grafo.nodos.len());
+    for n in &grafo.nodos {
+        if n.tipo != 0 {
+            callees.push(None);
+            continue;
+        }
+        let fn_idx = m.functions.iter().position(|f| !f.is_proto && f.name == n.nombre)
+            .ok_or_else(|| format!("función «{}» sin definición en módulo stitched", n.nombre))?;
+        let fn_ty = m.functions[fn_idx].ty;
+        let (ret_ty, params) = match &m.types[fn_ty] {
+            Type::Function { ret, params, .. } => (*ret, params.clone()),
+            _ => return Err(format!("tipo no-función para «{}»", n.nombre)),
+        };
+        let val_id = m.values.iter().position(|v| matches!(v.kind, ValueKind::Function(i) if i == fn_idx))
+            .ok_or_else(|| format!("sin ValueId para función «{}»", n.nombre))?;
+        callees.push(Some((fn_idx, val_id, fn_ty, ret_ty, params)));
+    }
+
+    let void_ty = asegurar_tipo(&mut m, Type::Void);
+    let i1_ty = asegurar_tipo(&mut m, Type::Int(1));
+    let i8_ty = asegurar_tipo(&mut m, Type::Int(8));
+    let i32_ty = asegurar_tipo(&mut m, Type::Int(32));
+    let i64_ty = asegurar_tipo(&mut m, Type::Int(64));
+    let ptr1_ty = asegurar_tipo(&mut m, Type::Ptr(1));
+
+    // Recolectar argumentos de la función/kernel sintetizada
+    // Clave de argumento: (clase, clave_id) -> índice en arg_tys
+    let mut arg_tys: Vec<ir::TypeId> = Vec::new();
+    let mut arg_meta: Vec<(u32, u32)> = Vec::new(); // (clase, bind_index)
+    let mut arg_map: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
+
+    if !grafo.es_kernel {
+        let mut max_arg: Option<usize> = None;
+        for n in &grafo.nodos {
+            for &(clase, a, _, _) in &n.args {
+                if clase == 0 {
+                    max_arg = Some(max_arg.map_or(a as usize, |x| x.max(a as usize)));
+                }
+            }
+        }
+        let n_args = max_arg.map_or(0, |a| a + 1);
+        arg_tys.resize(n_args, void_ty);
+        for (ni, n) in grafo.nodos.iter().enumerate() {
+            let Some((_, _, _, _, ref params)) = callees[ni] else { continue };
+            let mut pi = 0usize;
+            for &(clase, a, _, _) in &n.args {
+                match clase {
+                    0 => {
+                        if let Some(&pt) = params.get(pi) {
+                            arg_tys[a as usize] = pt;
+                        }
+                        arg_map.insert((0, a), a as usize);
+                        pi += 1;
+                    }
+                    1 => {
+                        if let Some(Some((_, _, _, c_ret_ty, _))) = callees.get(a as usize) {
+                            avanzar_params_stitched(&m, *c_ret_ty, params, &mut pi);
+                        } else {
+                            pi += 1;
+                        }
+                    }
+                    _ => {
+                        pi += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        for (ni, n) in grafo.nodos.iter().enumerate() {
+            let Some((_, _, _, _, ref params)) = callees[ni] else { continue };
+            let mut pi = 0usize;
+            for &(clase, a, _b, _c) in &n.args {
+                let pt = params.get(pi).copied().unwrap_or(ptr1_ty);
+                match clase {
+                    1 => {
+                        if let Some(Some((_, _, _, c_ret_ty, _))) = callees.get(a as usize) {
+                            avanzar_params_stitched(&m, *c_ret_ty, params, &mut pi);
+                        } else {
+                            pi += 1;
+                        }
+                    }
+                    2 => {
+                        arg_map.entry((2, a)).or_insert_with(|| {
+                            let idx = arg_tys.len();
+                            arg_tys.push(ptr1_ty);
+                            arg_meta.push((2, a));
+                            idx
+                        });
+                        pi += 1;
+                    }
+                    3 | 4 => {
+                        arg_map.entry((clase, a)).or_insert_with(|| {
+                            let idx = arg_tys.len();
+                            arg_tys.push(pt);
+                            arg_meta.push((clase, a));
+                            idx
+                        });
+                        pi += 1;
+                    }
+                    5 => {
+                        arg_map.entry((5, pt as u32)).or_insert_with(|| {
+                            let idx = arg_tys.len();
+                            arg_tys.push(pt);
+                            arg_meta.push((5, 0));
+                            idx
+                        });
+                        pi += 1;
+                    }
+                    _ => {
+                        pi += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let ret_ty = if grafo.es_kernel {
+        void_ty
+    } else {
+        callees.iter().rev().find_map(|c| c.as_ref().map(|x| x.3)).unwrap_or(void_ty)
+    };
+    let wrapper_ty = asegurar_tipo(&mut m, Type::Function { vararg: false, ret: ret_ty, params: arg_tys.clone() });
+
+    let mut values = m.values.clone();
+    let mut args = Vec::with_capacity(arg_tys.len());
+    for (i, &ty) in arg_tys.iter().enumerate() {
+        let vid = values.len();
+        values.push(ir::Value { ty, kind: ValueKind::Arg(i) });
+        args.push(vid);
+    }
+
+    let mut blocks: Vec<ir::BasicBlock> = vec![ir::BasicBlock::default()];
+    let mut cur_bb: usize = 0;
+    let mut node_vals: Vec<ir::ValueId> = Vec::with_capacity(grafo.nodos.len());
+
+    for (ni, n) in grafo.nodos.iter().enumerate() {
+        if n.tipo == 1 {
+            // EarlyReturnNode
+            let cond_v = match n.args.first() {
+                Some(&(1, cidx, _, _)) => *node_vals.get(cidx as usize).ok_or_else(|| format!("cond nodo {cidx} fuera de rango"))?,
+                _ => return Err("EarlyReturnNode sin condición".into()),
+            };
+            let cond_ty = values[cond_v].ty;
+            let cond_i1 = if m.types[cond_ty] == Type::Int(1) {
+                cond_v
+            } else {
+                let vid = values.len();
+                let pos = blocks[cur_bb].insts.len();
+                values.push(ir::Value { ty: i1_ty, kind: ValueKind::Inst(cur_bb, pos) });
+                blocks[cur_bb].insts.push(ir::Instr {
+                    inst: ir::Inst::Cast { op: ir::CastOp::Trunc, v: cond_v },
+                    ty: i1_ty,
+                    val: Some(vid),
+                });
+                vid
+            };
+            let ret_bb = blocks.len();
+            blocks.push(ir::BasicBlock {
+                insts: vec![ir::Instr { inst: ir::Inst::Ret(None), ty: void_ty, val: None }],
+            });
+            let cont_bb = blocks.len();
+            blocks.push(ir::BasicBlock::default());
+            blocks[cur_bb].insts.push(ir::Instr {
+                inst: ir::Inst::CondBr { c: cond_i1, t: ret_bb, f: cont_bb },
+                ty: void_ty,
+                val: None,
+            });
+            cur_bb = cont_bb;
+            node_vals.push(usize::MAX);
+            continue;
+        }
+        let (_fn_idx, val_id, fn_ty, c_ret_ty, ref params) = callees[ni].as_ref().unwrap();
+        let mut call_args = Vec::with_capacity(params.len());
+        let mut pi = 0usize;
+        for &(clase, a, b, c) in &n.args {
+            if clase == 1 {
+                let v = *node_vals.get(a as usize).ok_or_else(|| format!("nodo {a} fuera de rango"))?;
+                aplanar_valor_stitched(&m, &mut values, &mut blocks, cur_bb, v, params, &mut pi, &mut call_args);
+                continue;
+            }
+            let pt = params.get(pi).copied().unwrap_or(ptr1_ty);
+            let v = match clase {
+                0 => {
+                    let ai = *arg_map.get(&(0, a)).ok_or_else(|| format!("arg {a} fuera de rango"))?;
+                    args[ai]
+                }
+                2 => {
+                    let ai = *arg_map.get(&(2, a)).ok_or_else(|| format!("buffer {a} fuera de rango"))?;
+                    let base = args[ai];
+                    let ptr_v = if b == 0 {
+                        base
+                    } else {
+                        let off_v = values.len();
+                        values.push(ir::Value { ty: i64_ty, kind: ValueKind::Const(Const::Int(b as i128)) });
+                        let gv = values.len();
+                        let pos = blocks[cur_bb].insts.len();
+                        values.push(ir::Value { ty: ptr1_ty, kind: ValueKind::Inst(cur_bb, pos) });
+                        blocks[cur_bb].insts.push(ir::Instr {
+                            inst: ir::Inst::Gep { src_ty: i8_ty, ptr: base, idx: vec![off_v], inbounds: true },
+                            ty: ptr1_ty,
+                            val: Some(gv),
+                        });
+                        gv
+                    };
+                    if c != 0 {
+                        let lv = values.len();
+                        let pos = blocks[cur_bb].insts.len();
+                        values.push(ir::Value { ty: pt, kind: ValueKind::Inst(cur_bb, pos) });
+                        blocks[cur_bb].insts.push(ir::Instr {
+                            inst: ir::Inst::Load { ptr: ptr_v, align: 4 },
+                            ty: pt,
+                            val: Some(lv),
+                        });
+                        lv
+                    } else {
+                        ptr_v
+                    }
+                }
+                3 | 4 => {
+                    let ai = *arg_map.get(&(clase, a)).ok_or_else(|| format!("recurso ({clase},{a}) fuera de rango"))?;
+                    args[ai]
+                }
+                5 => {
+                    let ai = *arg_map.get(&(5, pt as u32)).ok_or_else(|| "thread_position_in_grid fuera de rango".to_string())?;
+                    args[ai]
+                }
+                _ => return Err(format!("clase de argumento stitched desconocida: {clase}")),
+            };
+            call_args.push(v);
+            pi += 1;
+        }
+        if call_args.len() != params.len() {
+            let ptys: Vec<String> = params.iter().map(|&t| tipo(&m, t)).collect();
+            return Err(format!(
+                "stitched «{}» nodo «{}»: {} args ({:?}) != {} params ({:?})",
+                grafo.nombre, n.nombre, call_args.len(), n.args, params.len(), ptys
+            ));
+        }
+        let inst = ir::Inst::Call { fnty: *fn_ty, callee: *val_id, args: call_args };
+        if m.types[*c_ret_ty] == Type::Void {
+            blocks[cur_bb].insts.push(ir::Instr { inst, ty: *c_ret_ty, val: None });
+            node_vals.push(usize::MAX);
+        } else {
+            let vid = values.len();
+            let pos = blocks[cur_bb].insts.len();
+            values.push(ir::Value { ty: *c_ret_ty, kind: ValueKind::Inst(cur_bb, pos) });
+            blocks[cur_bb].insts.push(ir::Instr { inst, ty: *c_ret_ty, val: Some(vid) });
+            node_vals.push(vid);
+        }
+    }
+    let ret_val = if grafo.es_kernel || m.types[ret_ty] == Type::Void {
+        None
+    } else {
+        node_vals.iter().rev().copied().find(|&v| v != usize::MAX)
+    };
+    blocks[cur_bb].insts.push(ir::Instr { inst: ir::Inst::Ret(ret_val), ty: void_ty, val: None });
+
+    let new_fn_idx = m.functions.len();
+    m.functions.push(ir::Function {
+        name: grafo.nombre.clone(),
+        ty: wrapper_ty,
+        is_proto: false,
+        values,
+        args,
+        blocks,
+    });
+
+    if grafo.es_kernel {
+        // Registrar !air.kernel con el ValueId de la nueva función y sus descriptores de argumento
+        let fn_val_id = m.agregar_valor_modulo(ir::Value { ty: wrapper_ty, kind: ValueKind::Function(new_fn_idx) });
+        let mut add_md = |md: Md| -> usize {
+            let id = m.md.len();
+            m.md.push(md);
+            id
+        };
+        let mut md_int = |m: &mut Module, v: i64| -> usize {
+            let vid = m.agregar_valor_modulo(ir::Value { ty: i32_ty, kind: ValueKind::Const(Const::Int(v as i128)) });
+            let id = m.md.len();
+            m.md.push(Md::Value(i32_ty, vid));
+            id
+        };
+        let mut md_str = |m: &mut Module, s: &str| -> usize {
+            let id = m.md.len();
+            m.md.push(Md::Str(s.to_string()));
+            id
+        };
+        let _ = add_md;
+        let mut arg_nodes = Vec::with_capacity(arg_meta.len());
+        for (idx, &(clase, bind)) in arg_meta.iter().enumerate() {
+            let m_idx = md_int(&mut m, idx as i64);
+            let ops = match clase {
+                2 => {
+                    let m_c = md_str(&mut m, "air.buffer");
+                    let m_loc = md_str(&mut m, "air.location_index");
+                    let m_b = md_int(&mut m, bind as i64);
+                    let m_1 = md_int(&mut m, 1);
+                    let m_rw = md_str(&mut m, "air.read_write");
+                    vec![Some(m_idx), Some(m_c), Some(m_loc), Some(m_b), Some(m_1), Some(m_rw)]
+                }
+                3 => {
+                    let m_c = md_str(&mut m, "air.texture");
+                    let m_loc = md_str(&mut m, "air.location_index");
+                    let m_b = md_int(&mut m, bind as i64);
+                    let m_1 = md_int(&mut m, 1);
+                    let m_rw = md_str(&mut m, "air.read_write");
+                    vec![Some(m_idx), Some(m_c), Some(m_loc), Some(m_b), Some(m_1), Some(m_rw)]
+                }
+                4 => {
+                    let m_c = md_str(&mut m, "air.sampler");
+                    let m_loc = md_str(&mut m, "air.location_index");
+                    let m_b = md_int(&mut m, bind as i64);
+                    let m_1 = md_int(&mut m, 1);
+                    vec![Some(m_idx), Some(m_c), Some(m_loc), Some(m_b), Some(m_1)]
+                }
+                5 => {
+                    let m_c = md_str(&mut m, "air.thread_position_in_grid");
+                    vec![Some(m_idx), Some(m_c)]
+                }
+                _ => continue,
+            };
+            let nid = m.md.len();
+            m.md.push(Md::Node(ops));
+            arg_nodes.push(Some(nid));
+        }
+        let m_fn = m.md.len();
+        m.md.push(Md::Value(wrapper_ty, fn_val_id));
+        let m_empty = m.md.len();
+        m.md.push(Md::Node(Vec::new()));
+        let m_args = m.md.len();
+        m.md.push(Md::Node(arg_nodes));
+        let m_entry = m.md.len();
+        m.md.push(Md::Node(vec![Some(m_fn), Some(m_empty), Some(m_args)]));
+        m.named_md.entry("air.kernel".to_string()).or_default().push(m_entry);
+    }
+    Ok(m)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Etapa {
     Kernel,

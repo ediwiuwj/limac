@@ -288,18 +288,59 @@ impl Tr<'_> {
                 TV::Id(self.b.vector_shuffle(st, None, x, y, mk).unwrap())
             }
             Inst::ExtractVal { v, idx } => {
-                let st = self.ty(ty)?;
-                let x = self.id(*v)?;
-                TV::Id(self.b.composite_extract(st, None, x, idx.clone()).unwrap())
+                let xv = self.tv(*v)?;
+                let vt = self.f.values[*v].ty;
+                if matches!(&xv, TV::Agg(_) | TV::Tex(_) | TV::Smp(_) | TV::Ptr(..)) || tiene_ptr(m, vt) {
+                    let mut cur = xv;
+                    for &i in idx {
+                        cur = match cur {
+                            TV::Agg(xs) => xs.get(i as usize).cloned().unwrap_or(TV::C(V::Undef)),
+                            TV::C(V::Undef) => TV::C(V::Undef),
+                            other if i == 0 => other,
+                            _ => TV::C(V::Undef),
+                        };
+                    }
+                    cur
+                } else {
+                    let st = self.ty(ty)?;
+                    let x = self.id_de(&xv, vt)?;
+                    TV::Id(self.b.composite_extract(st, None, x, idx.clone()).unwrap())
+                }
             }
             Inst::InsertVal { agg, v, idx } => {
-                let st = self.ty(ty)?;
-                let base = match self.tv(*agg)? {
-                    TV::C(V::Undef) => self.b.constant_null(st),
-                    other => self.id_de(&other, ty)?,
-                };
-                let x = self.id(*v)?;
-                TV::Id(self.b.composite_insert(st, None, x, base, idx.clone()).unwrap())
+                let av = self.tv(*agg)?;
+                let vv = self.tv(*v)?;
+                if tiene_ptr(m, ty) || matches!(&av, TV::Agg(_)) || matches!(&vv, TV::Agg(_) | TV::Tex(_) | TV::Smp(_) | TV::Ptr(..)) {
+                    fn insertar_tv(m: &Module, ty: TypeId, cur: TV, idx: &[u32], val: TV) -> TV {
+                        if idx.is_empty() {
+                            return val;
+                        }
+                        let (len, elem_ty) = match &m.types[ty] {
+                            Type::Struct { elems, .. } => (elems.len(), elems.get(idx[0] as usize).copied().unwrap_or(0)),
+                            Type::Array(n, e) => (*n as usize, *e),
+                            _ => return val,
+                        };
+                        let mut xs = match cur {
+                            TV::Agg(xs) => xs,
+                            _ => vec![TV::C(V::Undef); len],
+                        };
+                        let i = idx[0] as usize;
+                        if i < xs.len() {
+                            let sub = std::mem::replace(&mut xs[i], TV::C(V::Undef));
+                            xs[i] = insertar_tv(m, elem_ty, sub, &idx[1..], val);
+                        }
+                        TV::Agg(xs)
+                    }
+                    insertar_tv(m, ty, av, idx, vv)
+                } else {
+                    let st = self.ty(ty)?;
+                    let base = match av {
+                        TV::C(V::Undef) => self.b.constant_null(st),
+                        other => self.id_de(&other, ty)?,
+                    };
+                    let x = self.id_de(&vv, self.f.values[*v].ty)?;
+                    TV::Id(self.b.composite_insert(st, None, x, base, idx.clone()).unwrap())
+                }
             }
             Inst::Load { ptr, .. } => {
                 let p = self.tv(*ptr)?;

@@ -140,10 +140,8 @@ extern "C-unwind" fn biblioteca_defecto(_this: Id, _cmd: Sel) -> Id {
 extern "C-unwind" fn biblioteca_bundle(_this: Id, _cmd: Sel, bundle: Id, error: *mut Id) -> Id {
     biblioteca_de_bundle(bundle, error)
 }
-extern "C-unwind" fn biblioteca_stitched(_this: Id, _cmd: Sel, _desc: Id, error: *mut Id) -> Id {
-    clases::limpiar_error(error);
-    clases::poner_error(error, "MTLStitchedLibraryDescriptor no soportado");
-    std::ptr::null_mut()
+extern "C-unwind" fn biblioteca_stitched(_this: Id, _cmd: Sel, desc: Id, error: *mut Id) -> Id {
+    clases::nueva_biblioteca_stitched(desc, error)
 }
 extern "C-unwind" fn nuevo_heap(_this: Id, _cmd: Sel, desc: Id) -> Id {
     clases::nuevo_heap(desc)

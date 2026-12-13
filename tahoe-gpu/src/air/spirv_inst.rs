@@ -104,7 +104,7 @@ fn traducir_modo(m: &Module, e: &Entrada, op: &Opciones, estructurado: bool) -> 
             .argumentos
             .iter()
             .filter(|d| matches!(d.clase.as_str(), "air.buffer" | "air.indirect_buffer" | "air.visible_function_table") && d.int_tras("air.address_space") != Some(3))
-            .map(|d| d.int_tras("air.location_index").unwrap_or(0) as u32)
+            .map(|d| t.indice_u32(d, "air.location_index"))
             .collect();
         r.sort();
         r.dedup();
@@ -336,7 +336,10 @@ impl Tr<'_> {
         }
         for v in cruzan {
             let t = f.values[v].ty;
-            // punteros: la variable guarda el desplazamiento; texturas y samplers no cruzan por variables
+            // punteros: la variable guarda el desplazamiento; structs con punteros/texturas/samplers no cruzan por variables
+            if tiene_ptr(self.m, t) && espacio(self.m, t).is_none() {
+                continue;
+            }
             let st = if espacio(self.m, t).is_some() { self.t_u32 } else { self.ty(t)? };
             let pt = self.ptr_t(StorageClass::Function, st);
             let var = self.b.variable(pt, None, StorageClass::Function, None);
@@ -394,7 +397,7 @@ impl Tr<'_> {
             let tv = match d.clase.as_str() {
                 // una tabla de funciones visibles es un buffer (ver `llamada`)
                 "air.buffer" | "air.indirect_buffer" | "air.visible_function_table" => {
-                    let i = d.int_tras("air.location_index").unwrap_or(0) as u32;
+                    let i = self.indice_u32(d, "air.location_index");
                     if d.int_tras("air.address_space") == Some(3) {
                         TV::Ptr(Base::WgArg(i), Off::C(0))
                     } else {
@@ -403,13 +406,13 @@ impl Tr<'_> {
                     }
                 }
                 "air.texture" => {
-                    let i = d.int_tras("air.location_index").unwrap_or(0) as u32;
+                    let i = self.indice_u32(d, "air.location_index");
                     let nombre = d.txt_tras("air.arg_type_name").unwrap_or("");
                     let k = if nombre.contains("<uint") || nombre.contains("<ushort") || nombre.contains("<uchar") { 1 } else if nombre.contains("<int") || nombre.contains("<short") || nombre.contains("<char") { 2 } else { 0 };
                     self.tipos_textura.insert(i, k);
                     TV::Tex(i)
                 }
-                "air.sampler" => TV::Smp(Smp::Arg(d.int_tras("air.location_index").unwrap_or(0) as u32)),
+                "air.sampler" => TV::Smp(Smp::Arg(self.indice_u32(d, "air.location_index"))),
                 "air.thread_position_in_grid" => TV::Id(self.leer_builtin(BuiltIn::GlobalInvocationId, 3, t_arg)?),
                 "air.thread_position_in_threadgroup" => TV::Id(self.leer_builtin(BuiltIn::LocalInvocationId, 3, t_arg)?),
                 "air.threadgroup_position_in_grid" => TV::Id(self.leer_builtin(BuiltIn::WorkgroupId, 3, t_arg)?),
@@ -480,7 +483,7 @@ impl Tr<'_> {
                 "air.base_vertex" => TV::Id(self.leer_entero(BuiltIn::BaseVertex)?),
                 "air.base_instance" => TV::Id(self.leer_entero(BuiltIn::BaseInstance)?),
                 "air.vertex_input" => {
-                    let attr = d.int_tras("air.location_index").unwrap_or(0) as u32;
+                    let attr = self.indice_u32(d, "air.location_index");
                     let loc = self.atributos.len() as u32;
                     let st = self.ty(t_arg)?;
                     let pt = self.ptr_t(StorageClass::Input, st);
@@ -508,7 +511,9 @@ impl Tr<'_> {
                     let nombre = d.datos.iter().find_map(|x| match x { super::super::Dato::Txt(s) if s != "air.fragment_input" && !s.starts_with("air.") => Some(s.clone()), _ => None }).unwrap_or_default();
                     let loc = match self.op.varyings.get(&nombre) {
                         Some(&l) => l,
-                        None => self.varyings_out.len() as u32,
+                        None => (0u32..)
+                            .find(|l| !self.op.varyings.values().any(|&v| v == *l) && !self.varyings_out.iter().any(|(_, v)| *v == *l))
+                            .unwrap(),
                     };
                     let st = self.ty(t_arg)?;
                     let pt = self.ptr_t(StorageClass::Input, st);
@@ -558,7 +563,7 @@ impl Tr<'_> {
                     self.varyings_out.push((nombre, loc));
                 }
                 "air.render_target" => {
-                    let rt = d.propios().first().and_then(|x| match x { super::super::Dato::Int(i) => Some(*i as u32), _ => None }).unwrap_or(0);
+                    let rt = d.propios().first().and_then(|x| self.leer_dato_u32(x)).unwrap_or(0);
                     self.b.decorate(var, Decoration::Location, [Operand::LiteralBit32(rt)]);
                     self.colores.push(rt);
                 }
@@ -573,7 +578,7 @@ impl Tr<'_> {
     /// `[[color(n)]]` como argumento del fragment: el color que ya hay en el attachment n en este píxel, leído como
     /// input attachment (subpassLoad) del mismo attachment que se dibuja.
     fn leer_destino(&mut self, d: &Descripcion, t_arg: TypeId) -> Res<Word> {
-        let rt = d.propios().first().and_then(|x| match x { super::super::Dato::Int(i) => Some(*i as u32), _ => None }).unwrap_or(0);
+        let rt = d.propios().first().and_then(|x| self.leer_dato_u32(x)).unwrap_or(0);
         let (e, n) = match self.m.types[t_arg] {
             Type::Vector(n, e) => (e, n),
             _ => (t_arg, 1),
@@ -625,14 +630,35 @@ impl Tr<'_> {
         }
     }
 
+    /// Lee un entero inmediato o el valor especializado de una global de function constant (`Dato::Pred`).
+    fn leer_dato_u32(&self, dato: &super::super::Dato) -> Option<u32> {
+        match dato {
+            super::super::Dato::Int(v) => Some(*v as u32),
+            super::super::Dato::Pred(g) => {
+                let bytes = self.mem.globales.get(*g)?;
+                let mut buf = [0u8; 8];
+                let n = bytes.len().min(8);
+                buf[..n].copy_from_slice(&bytes[..n]);
+                Some(u64::from_le_bytes(buf) as u32)
+            }
+            _ => None,
+        }
+    }
+
+    fn indice_u32(&self, d: &Descripcion, clave: &str) -> u32 {
+        d.tras(clave).and_then(|x| self.leer_dato_u32(x)).unwrap_or(0)
+    }
+
     /// Si el argumento o la salida depende de una function constant, su valor (tras especializar).
     fn predicado(&self, d: &Descripcion) -> Option<bool> {
-        if !d.tiene("air.function_constant") && d.clase != "air.function_constant" {
-            return None;
+        if let Some(super::super::Dato::Pred(g)) = d.tras("air.function_constant") {
+            return Some(self.mem.globales.get(*g)?.iter().any(|&b| b != 0));
         }
-        let g = d.datos.iter().find_map(|x| match x { super::super::Dato::Pred(g) => Some(*g), _ => None })?;
-        // tras especializar, el predicado está en la memoria de su global (un bool de Metal: un byte)
-        Some(self.mem.globales.get(g)?.first().copied().unwrap_or(0) != 0)
+        if d.clase == "air.function_constant" {
+            let g = d.datos.iter().find_map(|x| match x { super::super::Dato::Pred(g) => Some(*g), _ => None })?;
+            return Some(self.mem.globales.get(g)?.iter().any(|&b| b != 0));
+        }
+        None
     }
 
     /// Tamaño de la rejilla (constantes de empuje: x, y, z en hilos).

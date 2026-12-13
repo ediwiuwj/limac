@@ -572,6 +572,170 @@ pub fn nueva_biblioteca(datos: &[u8], error: *mut Id) -> Id {
     }
 }
 
+/// Argumento de un nodo stitched: `(clase, a, b, c)`:
+/// - `0`: `MTLFunctionStitchingInputNode` (`a = argumentIndex`)
+/// - `1`: `MTLFunctionStitchingFunctionNode` (`a = node_idx`)
+/// - `2`: `MTLFunctionStitchingInputBufferAddress` (`a = bindIndex`, `b = byteOffset`, `c = dereference`)
+/// - `3`: `MTLFunctionStitchingInputTexture` (`a = bindIndex`)
+/// - `4`: `MTLFunctionStitchingInputSampler` (`a = bindIndex`)
+/// - `5`: `MTLFunctionStitchingBuiltinThreadPositionInGrid`
+type ArgStitched = (u32, u32, u32, u32);
+/// Nodo en orden topológico: `(tipo_nodo, nombre, args)` donde `tipo_nodo`: 0 = FunctionNode, 1 = EarlyReturnNode.
+type NodoStitchedSer = (u32, String, Vec<ArgStitched>);
+
+unsafe fn visitar_nodo_stitched(
+    nodo: Id,
+    visitados: &mut std::collections::HashMap<usize, u32>,
+    nodos: &mut Vec<NodoStitchedSer>,
+) -> Option<ArgStitched> {
+    if nodo.is_null() {
+        return None;
+    }
+    let cls = std::ffi::CStr::from_ptr(objc::class_getName(objc::object_getClass(nodo))).to_string_lossy();
+    if cls.contains("InputBufferAddress") {
+        let bind: u64 = objc::m0(nodo, "bindIndex");
+        let off: u64 = objc::m0(nodo, "byteOffset");
+        let deref: i8 = objc::m0(nodo, "dereference");
+        return Some((2, bind as u32, off as u32, (deref != 0) as u32));
+    }
+    if cls.contains("InputTexture") {
+        let bind: u64 = objc::m0(nodo, "bindIndex");
+        return Some((3, bind as u32, 0, 0));
+    }
+    if cls.contains("InputSampler") {
+        let bind: u64 = objc::m0(nodo, "bindIndex");
+        return Some((4, bind as u32, 0, 0));
+    }
+    if cls.contains("BuiltinThreadPositionInGrid") {
+        return Some((5, 0, 0, 0));
+    }
+    if objc::m1::<Sel, i8>(nodo, "respondsToSelector:", objc::sel("argumentIndex")) != 0 {
+        let idx: u64 = objc::m0(nodo, "argumentIndex");
+        return Some((0, idx as u32, 0, 0));
+    }
+    let clave = nodo as usize;
+    if let Some(&idx) = visitados.get(&clave) {
+        return Some((1, idx, 0, 0));
+    }
+    if objc::m1::<Sel, i8>(nodo, "respondsToSelector:", objc::sel("controlDependencies")) != 0 {
+        let deps: Id = objc::m0(nodo, "controlDependencies");
+        if !deps.is_null() {
+            let nd: u64 = objc::m0(deps, "count");
+            for i in 0..nd {
+                let d: Id = objc::m1(deps, "objectAtIndex:", i);
+                let _ = visitar_nodo_stitched(d, visitados, nodos);
+            }
+        }
+    }
+    if cls.contains("EarlyReturnNode") {
+        let cond: Id = objc::m0(nodo, "condition");
+        let mut args = Vec::new();
+        if let Some(c) = visitar_nodo_stitched(cond, visitados, nodos) {
+            args.push(c);
+        }
+        let idx = nodos.len() as u32;
+        nodos.push((1, String::new(), args));
+        visitados.insert(clave, idx);
+        return Some((1, idx, 0, 0));
+    }
+    let mut args = Vec::new();
+    if objc::m1::<Sel, i8>(nodo, "respondsToSelector:", objc::sel("arguments")) != 0 {
+        let arr: Id = objc::m0(nodo, "arguments");
+        if !arr.is_null() {
+            let na: u64 = objc::m0(arr, "count");
+            for i in 0..na {
+                let a: Id = objc::m1(arr, "objectAtIndex:", i);
+                if let Some(par) = visitar_nodo_stitched(a, visitados, nodos) {
+                    args.push(par);
+                }
+            }
+        }
+    }
+    let nombre = if objc::m1::<Sel, i8>(nodo, "respondsToSelector:", objc::sel("name")) != 0 {
+        objc::texto(objc::m0(nodo, "name"))
+    } else {
+        cls.into_owned()
+    };
+    let idx = nodos.len() as u32;
+    nodos.push((0, nombre, args));
+    visitados.insert(clave, idx);
+    Some((1, idx, 0, 0))
+}
+
+pub fn nueva_biblioteca_stitched(desc: Id, error: *mut Id) -> Id {
+    limpiar_error(error);
+    if desc.is_null() {
+        poner_error(error, "MTLStitchedLibraryDescriptor nulo");
+        return std::ptr::null_mut();
+    }
+    let id = nuevo_id();
+    let mut e = Escritor::default();
+    e.u32(id);
+    // SAFETY: desc es un MTLStitchedLibraryDescriptor de Metal.
+    unsafe {
+        let funcs: Id = objc::m0(desc, "functions");
+        let nf: u64 = if funcs.is_null() { 0 } else { objc::m0(funcs, "count") };
+        let mut lista_funcs = Vec::new();
+        for i in 0..nf {
+            let f: Id = objc::m1(funcs, "objectAtIndex:", i);
+            if let Some(fs) = estado::<Funcion>(f) {
+                let bib = estado::<Biblioteca>(fs.biblioteca).map(|b| b.id).unwrap_or(0);
+                let visible = if fs.alias.is_empty() { fs.nombre.clone() } else { fs.alias.clone() };
+                lista_funcs.push((bib, fs.nombre.clone(), visible, fs.constantes.clone()));
+            }
+        }
+        e.u32(lista_funcs.len() as u32);
+        for (bib, nombre, visible, constantes) in lista_funcs {
+            e.u32(bib).texto(&nombre).texto(&visible);
+            if constantes.is_empty() {
+                e.u32(0);
+            } else {
+                e.0.extend_from_slice(&constantes);
+            }
+        }
+        let grafos: Id = objc::m0(desc, "functionGraphs");
+        let ng: u64 = if grafos.is_null() { 0 } else { objc::m0(grafos, "count") };
+        e.u32(ng as u32);
+        for i in 0..ng {
+            let g: Id = objc::m1(grafos, "objectAtIndex:", i);
+            let fn_name = objc::texto(objc::m0(g, "functionName"));
+            let out_node: Id = objc::m0(g, "outputNode");
+            let es_kernel: u32 = if out_node.is_null() { 1 } else { 0 };
+            let mut visitados = std::collections::HashMap::new();
+            let mut nodos = Vec::new();
+            if !out_node.is_null() {
+                let _ = visitar_nodo_stitched(out_node, &mut visitados, &mut nodos);
+            } else {
+                let gnodes: Id = objc::m0(g, "nodes");
+                let gnn: u64 = if gnodes.is_null() { 0 } else { objc::m0(gnodes, "count") };
+                for j in 0..gnn {
+                    let gn: Id = objc::m1(gnodes, "objectAtIndex:", j);
+                    let _ = visitar_nodo_stitched(gn, &mut visitados, &mut nodos);
+                }
+            }
+            e.texto(&fn_name).u32(es_kernel).u32(nodos.len() as u32);
+            for (tipo_nodo, cname, args) in nodos {
+                e.u32(tipo_nodo).texto(&cname).u32(args.len() as u32);
+                for (clase, a, b, c) in args {
+                    e.u32(clase).u32(a).u32(b).u32(c);
+                }
+            }
+        }
+    }
+    match pedir(tipo::BIBLIOTECA_STITCHED, &e.0) {
+        Ok(r) => {
+            let mut l = Lector::new(&r);
+            let n = l.u32().unwrap_or(0);
+            let nombres = (0..n).filter_map(|_| l.texto().ok()).collect();
+            crear(&clases().biblioteca, Biblioteca { id, nombres, etiqueta: std::ptr::null_mut() })
+        }
+        Err(er) => {
+            poner_error(error, &format!("biblioteca stitched: {er}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Bytes de un dispatch_data_t.
 ///
 /// # Safety

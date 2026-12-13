@@ -115,10 +115,15 @@ struct Render {
     por_topologia_d: HashMap<Variante, PipelineRender>,
 }
 
+enum FuenteBiblioteca {
+    Metallib(Vec<u8>),
+    Stitched(HashMap<String, air::ir::Module>),
+}
+
 struct Cliente {
     motor: Arc<Mutex<Motor>>,
     buffers: HashMap<u32, BufferCompartido>,
-    bibliotecas: HashMap<u32, Vec<u8>>,
+    bibliotecas: HashMap<u32, FuenteBiblioteca>,
     pipelines: HashMap<u32, Pipeline>,
     texturas: HashMap<u32, TexturaServidor>,
     samplers: HashMap<u32, vk::Sampler>,
@@ -141,7 +146,7 @@ fn valor_constante(tipo: u32, b: &[u8]) -> V {
         37..=44 => vec(((tipo - 37) % 4 + 1) as usize, &|k| V::Int(16, u(k, 2))),
         45..=52 => vec(((tipo - 45) % 4 + 1) as usize, &|k| V::Int(8, u(k, 1))),
         53..=56 => vec((tipo - 52) as usize, &|k| V::Int(1, (u(k, 1) != 0) as u64)),
-        81..=88 => V::Int(64, u(0, 8)),
+        81..=88 => vec(((tipo - 81) % 4 + 1) as usize, &|k| V::Int(64, u(k, 8))),
         _ => V::Int(32, u(0, 4)),
     }
 }
@@ -216,6 +221,19 @@ fn io(e: String) -> std::io::Error {
 }
 
 impl Cliente {
+    fn cargar_modulo(&self, bib: u32, func: &str) -> std::io::Result<air::ir::Module> {
+        match self.bibliotecas.get(&bib).ok_or_else(|| io(format!("biblioteca {bib} desconocida")))? {
+            FuenteBiblioteca::Metallib(datos) => {
+                let b = metallib::Biblioteca::leer(datos).map_err(io)?;
+                let f = b.funciones.iter().find(|f| f.nombre == func).ok_or_else(|| io(format!("la biblioteca no tiene «{func}»")))?;
+                air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)
+            }
+            FuenteBiblioteca::Stitched(mapa) => {
+                mapa.get(func).cloned().ok_or_else(|| io(format!("la biblioteca stitched no tiene «{func}»")))
+            }
+        }
+    }
+
     fn atender(&mut self, c: UnixStream) -> std::io::Result<()> {
         let mut r = BufReader::new(c.try_clone()?);
         let mut w = c;
@@ -298,7 +316,59 @@ impl Cliente {
                 for f in &b.funciones {
                     e.texto(&f.nombre);
                 }
-                self.bibliotecas.insert(id, datos);
+                self.bibliotecas.insert(id, FuenteBiblioteca::Metallib(datos));
+            }
+            tipo::BIBLIOTECA_STITCHED => {
+                let id = l.u32()?;
+                let nf = l.u32()?;
+                let mut fuentes: HashMap<String, air::ir::Module> = HashMap::new();
+                for _ in 0..nf {
+                    let (b, nombre, visible) = (l.u32()?, l.texto()?, l.texto()?);
+                    let _ = leer_constantes(&mut l)?;
+                    if b != 0 {
+                        let mut o = self.cargar_modulo(b, &nombre)?;
+                        if visible != nombre {
+                            for f in &mut o.functions {
+                                if !f.is_proto && f.name == nombre {
+                                    f.name = visible.clone();
+                                }
+                            }
+                        }
+                        fuentes.insert(visible, o);
+                    }
+                }
+                let ng = l.u32()?;
+                let mut mapa: HashMap<String, air::ir::Module> = HashMap::new();
+                let mut nombres: Vec<String> = Vec::with_capacity(ng as usize);
+                for _ in 0..ng {
+                    let gnombre = l.texto()?;
+                    let es_kernel = l.u32()? != 0;
+                    let nn = l.u32()?;
+                    let mut nodos = Vec::with_capacity(nn as usize);
+                    for _ in 0..nn {
+                        let tipo = l.u32()?;
+                        let cname = l.texto()?;
+                        let na = l.u32()?;
+                        let mut args = Vec::with_capacity(na as usize);
+                        for _ in 0..na {
+                            let clase = l.u32()?;
+                            let a = l.u32()?;
+                            let b = l.u32()?;
+                            let c = l.u32()?;
+                            args.push((clase, a, b, c));
+                        }
+                        nodos.push(air::NodoStitched { tipo, nombre: cname, args });
+                    }
+                    let grafo = air::GrafoStitched { nombre: gnombre.clone(), es_kernel, nodos };
+                    let m = air::construir_stitched(&grafo, &fuentes).map_err(io)?;
+                    nombres.push(gnombre.clone());
+                    mapa.insert(gnombre, m);
+                }
+                e.u32(nombres.len() as u32);
+                for n in &nombres {
+                    e.texto(n);
+                }
+                self.bibliotecas.insert(id, FuenteBiblioteca::Stitched(mapa));
             }
             tipo::PIPELINE_COMPUTO => {
                 let (id, bib, func) = (l.u32()?, l.u32()?, l.texto()?);
@@ -313,10 +383,7 @@ impl Cliente {
                     }
                 }
                 let modulo = |bib: u32, func: &str| -> std::io::Result<air::ir::Module> {
-                    let datos = self.bibliotecas.get(&bib).ok_or_else(|| io(format!("biblioteca {bib} desconocida")))?;
-                    let b = metallib::Biblioteca::leer(datos).map_err(io)?;
-                    let f = b.funciones.iter().find(|f| f.nombre == func).ok_or_else(|| io(format!("la biblioteca no tiene «{func}»")))?;
-                    air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)
+                    self.cargar_modulo(bib, func)
                 };
                 let mut m = modulo(bib, &func)?;
                 let enlazadas: Vec<(String, air::ir::Module)> = todas
@@ -359,10 +426,7 @@ impl Cliente {
                         ruta.push(l.u32()?);
                     }
                 }
-                let datos = self.bibliotecas.get(&bib).ok_or_else(|| io(format!("biblioteca {bib} desconocida")))?;
-                let b = metallib::Biblioteca::leer(datos).map_err(io)?;
-                let f = b.funciones.iter().find(|f| f.nombre == func).ok_or_else(|| io(format!("la biblioteca no tiene «{func}»")))?;
-                let m = air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)?;
+                let m = self.cargar_modulo(bib, &func)?;
                 let forma = air::entradas(&m).first().and_then(|ent| air::campos_argumentos_ruta(&m, ent, indice, &ruta));
                 let (tam, alin, campos) = forma.unwrap_or((0, 8, Vec::new()));
                 e.u32(tam).u32(alin).u32(campos.len() as u32);
@@ -482,10 +546,7 @@ impl Cliente {
                     }
                 }
                 let modulo = |bib: u32, func: &str| -> std::io::Result<air::ir::Module> {
-                    let datos = self.bibliotecas.get(&bib).ok_or_else(|| io(format!("biblioteca {bib} desconocida")))?;
-                    let b = metallib::Biblioteca::leer(datos).map_err(io)?;
-                    let f = b.funciones.iter().find(|f| f.nombre == func).ok_or_else(|| io(format!("la biblioteca no tiene «{func}»")))?;
-                    air::ir::leer(b.bitcode(f).map_err(io)?).map_err(io)
+                    self.cargar_modulo(bib, func)
                 };
                 let modulos_enlazados = |k: usize| -> std::io::Result<Vec<(String, air::ir::Module)>> {
                     enlazadas[k]

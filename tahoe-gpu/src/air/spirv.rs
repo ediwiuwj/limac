@@ -176,6 +176,7 @@ enum TV {
     PtrSel(Word, Box<TV>, Box<TV>),
     Tex(u32),
     Smp(Smp),
+    Agg(Vec<TV>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -279,6 +280,15 @@ fn espacio(m: &Module, t: TypeId) -> Option<u32> {
     match m.types.get(t)? {
         Type::Ptr(a) => Some(*a),
         _ => None,
+    }
+}
+
+fn tiene_ptr(m: &Module, t: TypeId) -> bool {
+    match m.types.get(t) {
+        Some(Type::Ptr(_)) => true,
+        Some(Type::Struct { elems, .. }) => elems.iter().any(|&e| tiene_ptr(m, e)),
+        Some(Type::Array(_, e)) => tiene_ptr(m, *e),
+        _ => false,
     }
 }
 

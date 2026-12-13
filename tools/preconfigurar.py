@@ -47,6 +47,13 @@ DSLOCAL = "private/var/db/dslocal/nodes/Default"
 GLOBAL = "Library/Preferences/.GlobalPreferences.plist"
 SETUPDONE = "private/var/db/.AppleSetupDone"
 UID = 501
+DESACTIVADOS = f"private/var/db/com.apple.xpc.launchd/disabled.{UID}.plist"
+DISKARB = "Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist"
+# Agentes de la sesión del usuario que se apagan, con el motivo:
+#   callservicesd (llamadas de iPhone y FaceTime): al iniciar sesión guarda «registeredProviders» en el llavero y, como
+#   en tahoe-run la sesión no marca el llavero login como predeterminado, macOS saca el diálogo «Llavero no encontrado».
+#   En una máquina sin teléfono ni cuenta de Apple no hace falta (probado en Metal 2, parte 5H, corrida r147).
+AGENTES_APAGADOS = ["com.apple.telephonyutilities.callservicesd"]
 ITERACIONES = 45000                          # del orden de lo que usa macOS para las cuentas locales
 
 
@@ -102,7 +109,7 @@ def aplicar(raiz, usuario, nombre, idioma):
     # El índice de dslocal (sqlindex) se aparta como hacen las herramientas de despliegue: opendirectoryd lo rehace al
     # arrancar con el usuario nuevo. Se devuelve al deshacer.
     indices = [f"{DSLOCAL}/{n}" for n in ("sqlindex", "sqlindex-shm", "sqlindex-wal")]
-    rels = [f"{DSLOCAL}/groups/admin.plist", GLOBAL, SETUPDONE] + indices
+    rels = [f"{DSLOCAL}/groups/admin.plist", GLOBAL, SETUPDONE, DESACTIVADOS, DISKARB] + indices
     estado, copias = respaldo(raiz, rels)
     with open(estado, "w") as f:               # apuntado antes de tocar nada: si algo falla, se puede deshacer
         json.dump({"usuario": usuario, "casa": f"/Users/{usuario}", "copias": copias, "fecha": time.strftime("%Y-%m-%d %H:%M")}, f, indent=1)
@@ -210,6 +217,38 @@ def hacer(raiz, usuario, nombre, idioma, clave, indices):
         "LastPreLoginTasksPerformedBuild": bld,
         "LastPrivacyBundleVersion": "2.0",
     })
+
+    # Agentes apagados en la sesión del usuario (ver AGENTES_APAGADOS); se respeta el formato que ya tenga el archivo.
+    des_p = os.path.join(raiz, DESACTIVADOS)
+    crudo = open(des_p, "rb").read() if os.path.exists(des_p) else b""
+    formato = plistlib.FMT_XML if crudo.startswith(b"<?xml") else plistlib.FMT_BINARY
+    des = plistlib.loads(crudo) if crudo else {}
+    for etiqueta in AGENTES_APAGADOS:
+        des[etiqueta] = True
+    os.makedirs(os.path.dirname(des_p), exist_ok=True)
+    with open(des_p + ".tmp", "wb") as f:
+        plistlib.dump(des, f, fmt=formato)
+    os.replace(des_p + ".tmp", des_p)
+
+    # Evitar el diálogo «El ordenador no ha podido leer el disco conectado» de diskarbitrationd sobre los discos emulados
+    # (disk2s1 ya está montado por virtiofs en /Volumes/Linux, sin fs_probe para GPT Linux Filesystem).
+    da_p = os.path.join(raiz, DISKARB)
+    da = plistlib.loads(open(da_p, "rb").read()) if os.path.exists(da_p) else {}
+    da["DADisableUnreadableNotification"] = True
+    da["DADisableUnrepairableNotification"] = True
+    escribir(da_p, da)
+
+    # Al saltarse el asistente inicial (.AppleSetupDone), com.apple.controlcenter.plist no existe y ControlCenter no
+    # registra ningún extra en el lado derecho de la barra de menús; además ShortcutsMigrator intenta migrar flujos de
+    # la barra y bloquea el hilo principal esperando a VoiceShortcuts antes de llamar a «Adding menu extras for modules».
+    # Se inicializan los ítems estándar visibles y se marca la migración como ya intentada.
+    cc_p = os.path.join(destino, "Library/Preferences/com.apple.controlcenter.plist")
+    cc = plistlib.loads(open(cc_p, "rb").read()) if os.path.exists(cc_p) else {}
+    for k in ("NSStatusItem Visible BentoBox", "NSStatusItem Visible Clock",
+              "NSStatusItem Visible WiFi", "NSStatusItem Visible Battery",
+              "HasAttemptedMenuBarWorkflowMigration"):
+        cc.setdefault(k, True)
+    escribir(cc_p, cc)
 
     # 4. Asistente de configuración hecho
     open(os.path.join(raiz, SETUPDONE), "w").close()

@@ -5074,8 +5074,14 @@ fn uc_iosurface(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
             }
             0
         }
+        // IOSurfaceRootUserClient selector 0xd (get_surface_limits): devuelve `_ioSurfaceLimits` (0x28 bytes).
+        // `IOSurfaceGetPropertyMaximum` lee +0x08 (max bytesPerRow), +0x10 (max width) y +0x18 (max height);
+        // si quedan en 0, `_WSCompositorMaxWidth()` vale 0 y SkyLight descarta `menubar.logo` y `menubar.text`.
         0xd => {
             let mut info = [0u8; 0x28];
+            info[0x08..0x10].copy_from_slice(&262_144u64.to_le_bytes());
+            info[0x10..0x18].copy_from_slice(&16_384u64.to_le_bytes());
+            info[0x18..0x20].copy_from_slice(&16_384u64.to_le_bytes());
             info[0x22..0x24].copy_from_slice(&1u16.to_le_bytes());
             let n = want.min(info.len());
             c.outband[..n].copy_from_slice(&info[..n]);

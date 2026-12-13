@@ -64,6 +64,11 @@ pub mod tipo {
     /// driver → servidor: vista sobre otra textura (newTextureViewWithPixelFormat:...) {u32 id, u32 padre, u32 tipo,
     /// u32 formato, u32 nivel0, u32 niveles, u32 capa0, u32 capas}. Respuesta vacía.
     pub const TEXTURA_VISTA: u32 = 13;
+    /// driver → servidor: biblioteca stitched (newLibraryWithStitchedDescriptor:error:) {u32 id, u32 n_funcs,
+    /// n_funcs × {u32 bib, texto nombre, texto alias, constantes}, u32 n_grafos, n_grafos × {texto nombre, u32 n_nodos,
+    /// n_nodos × {texto callee, u32 n_args, n_args × {u32 clase (0 input, 1 nodo), u32 idx}}}}.
+    /// Respuesta: {u32 n, n × texto nombre de función}.
+    pub const BIBLIOTECA_STITCHED: u32 = 14;
     /// servidor → driver: error (texto).
     pub const ERROR: u32 = 0xffff_ffff;
 }

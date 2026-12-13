@@ -486,7 +486,8 @@ impl Motor {
             let va: Vec<vk::VertexInputAttributeDescription> =
                 desc.atributos.iter().map(|a| vk::VertexInputAttributeDescription::default().location(a.location).binding(a.buffer).format(a.formato).offset(a.offset)).collect();
             let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&va);
-            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(desc.topologia);
+            let reiniciar = matches!(desc.topologia, vk::PrimitiveTopology::LINE_STRIP | vk::PrimitiveTopology::TRIANGLE_STRIP);
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(desc.topologia).primitive_restart_enable(reiniciar);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let lineas = desc.relleno == 1 && self.gpu.lineas;
             let rs = vk::PipelineRasterizationStateCreateInfo::default()

@@ -922,6 +922,28 @@ impl Module {
     /// resuelve cada `<nombre>.MTL_VISIBLE_FN_REF` con la definición `<nombre>` de los dos módulos. Si `alias` da otro
     /// nombre para una externa (p. ej. la única función enlazada del pipeline), se usa ese. Devuelve las que quedan
     /// sin resolver.
+    /// Añade un valor al ámbito del módulo y desplaza los valores locales de todas las funciones existentes.
+    pub fn agregar_valor_modulo(&mut self, val: Value) -> ValueId {
+        let na = self.values.len();
+        let mv = |x: ValueId| if x >= 1_000_000_000 || x < na { x } else { x + 1 };
+        for f in &mut self.functions {
+            if f.values.len() < na {
+                continue;
+            }
+            let locales = f.values.split_off(na);
+            f.values.push(val.clone());
+            f.values.extend(locales);
+            for v in f.values.iter_mut().skip(na + 1) {
+                if let ValueKind::Const(c) = &mut v.kind {
+                    mapear_const(c, &mv);
+                }
+            }
+            desplazar_ids(f, &mv);
+        }
+        self.values.push(val);
+        na
+    }
+
     pub fn enlazar(&mut self, otro: &Module, alias: &HashMap<String, String>) -> Vec<String> {
         // tipos: los de `otro` que ya existan (estructuralmente) se comparten; si no, se añaden
         let mut tmap: Vec<TypeId> = Vec::with_capacity(otro.types.len());
