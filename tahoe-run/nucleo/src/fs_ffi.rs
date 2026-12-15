@@ -31,7 +31,7 @@ use super::fs::{
     lseek_whence_a_linux, mmap_flags_a_linux, mwl_resolver_entrada, pack_entry, pack_volumen,
     parsear_dev_ttys, parsear_linea_mountinfo_tmpfs, parsear_linux_root_mode, parsear_overlays,
     sandbox_formatear_token, sufijo_audio_anfitrion, sufijo_audio_invitado, sufijo_linux_invitado,
-    sufijo_metal_anfitrion, sufijo_metal_invitado, sufijo_overlay_anfitrion, sufijo_overlay_invitado,
+    sufijo_metal_anfitrion, sufijo_metal_invitado, sufijo_rgfx_anfitrion, sufijo_rgfx_invitado, RGFX_GUEST, sufijo_overlay_anfitrion, sufijo_overlay_invitado,
 };
 use super::fs2::tahoe_resolve_skip as resolve_skip;
 use super::iokit_linux::{parsear_volsize_texto, repartir_espacio_apfs};
@@ -1430,6 +1430,17 @@ fn metal_dir_cached() -> *const c_char {
     st.metal_dir
 }
 
+/// Rama Metal: `TAHOE_RGFX` activa la redirección de `reims-graphics.bundle` hacia `TAHOE_METAL`.
+fn rgfx_dir() -> *const c_char {
+    // SAFETY: literal C estático NUL-terminado.
+    let r = unsafe { getenv(c"TAHOE_RGFX".as_ptr()) };
+    // SAFETY: `r` es una cadena C válida del entorno si no es nula.
+    if r.is_null() || unsafe { *r } == 0 {
+        return ptr::null();
+    }
+    metal_dir_cached()
+}
+
 fn metal_overlay_dev() -> u64 {
     let mut st = VOLS.bloquear();
     if !st.metal_dev_known {
@@ -1465,6 +1476,17 @@ pub unsafe extern "C" fn tahoe_metal_path(guest: *const c_char, out: *mut c_char
             // SAFETY: `out` tiene `cap` bytes escribibles según precondición.
             let dst = unsafe { slice::from_raw_parts_mut(out.cast::<u8>(), cap) };
             escribir_cstr(dst, &[db, b"/TahoeMetal.bundle", suf]);
+            return 1;
+        }
+    }
+    let rdir = rgfx_dir();
+    if !rdir.is_null() {
+        // SAFETY: `rdir` es una cadena C válida.
+        let db = unsafe { CStr::from_ptr(rdir).to_bytes() };
+        if let Some(suf) = sufijo_rgfx_invitado(gb) {
+            // SAFETY: `out` tiene `cap` bytes escribibles según precondición.
+            let dst = unsafe { slice::from_raw_parts_mut(out.cast::<u8>(), cap) };
+            escribir_cstr(dst, &[db, b"/reims-graphics.bundle", suf]);
             return 1;
         }
     }
@@ -1513,6 +1535,16 @@ pub unsafe extern "C" fn tahoe_metal_guest(host: *const c_char, out: *mut c_char
                     let dst = unsafe { slice::from_raw_parts_mut(out.cast::<u8>(), cap) };
                     escribir_cstr(dst, &[METAL_GUEST, suf]);
                     return 1;
+                }
+            }
+            if !rgfx_dir().is_null() {
+                if let Some(suf) = sufijo_rgfx_anfitrion(hb, db) {
+                    if RGFX_GUEST.len() + suf.len() < cap {
+                        // SAFETY: `out` tiene `cap` bytes escribibles.
+                        let dst = unsafe { slice::from_raw_parts_mut(out.cast::<u8>(), cap) };
+                        escribir_cstr(dst, &[RGFX_GUEST, suf]);
+                        return 1;
+                    }
                 }
             }
         }
@@ -1764,6 +1796,15 @@ fn resolve_bytes<'a>(guest: &'a [u8], buf: &'a mut [u8]) -> &'a [u8] {
         let db = unsafe { CStr::from_ptr(dir) }.to_bytes();
         if let Some(suf) = sufijo_metal_invitado(g) {
             let n = escribir_cstr(buf, &[db, b"/TahoeMetal.bundle", suf]);
+            return &buf[..n];
+        }
+    }
+    let rdir = rgfx_dir();
+    if !rdir.is_null() {
+        // SAFETY: `rdir` es una cadena C válida del entorno.
+        let db = unsafe { CStr::from_ptr(rdir) }.to_bytes();
+        if let Some(suf) = sufijo_rgfx_invitado(g) {
+            let n = escribir_cstr(buf, &[db, b"/reims-graphics.bundle", suf]);
             return &buf[..n];
         }
     }

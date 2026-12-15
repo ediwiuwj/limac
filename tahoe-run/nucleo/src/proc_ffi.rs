@@ -2976,6 +2976,7 @@ unsafe extern "C" fn bsd_fork(c: *mut Ctx) -> c_long {
             memfd_reopen();
             ports_forked_child();
             fileport_forked_child();
+            crate::rgfx_ffi::tras_fork_hijo();
             reenable_dispatch();
             thread_reg_forked_child();
         }

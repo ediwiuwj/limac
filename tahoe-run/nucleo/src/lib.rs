@@ -68,6 +68,8 @@ pub mod mach_semaforo;
 mod mach_semaforo_ffi;
 mod sem_ffi;
 pub mod iokit;
+pub mod rgfx;
+mod rgfx_ffi;
 pub mod iokit_linux;
 mod iokit_ffi;
 mod mach_ffi;

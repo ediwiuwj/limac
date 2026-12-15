@@ -37,6 +37,8 @@ use super::iokit_linux::{
     parsear_os_release_nombre,
 };
 use super::mach_mig;
+use super::rgfx::{self, ESCALARES, ESTRUCTURA_MAX, TAM_IOGPU_INFO, TipoCliente};
+use super::rgfx_ffi;
 use super::runtime_ffi::{
     Cerrojo, KO_IOSURFACE, __errno_location, alloc_port, escribir_invitado, getpid, kobj_free, kobj_lookup,
     kobj_make, leer_invitado, logf_, trace_all, trace_file_on,
@@ -2854,11 +2856,19 @@ impl IoState {
         self.fb_props(accel);
 
         if getenv_bytes(c"TAHOE_METAL").is_some() {
+            // Rama Metal: con `TAHOE_RGFX` (y el programa en `TAHOE_RGFX_PROGRAMAS`, si se da) el mismo acelerador
+            // anuncia el bundle de reims-vgpu, cuyas llamadas van a `gpu-host` (ver `rgfx_ffi`). La pantalla y las
+            // superficies siguen como con `TahoeMetal`.
+            let rgfx = rgfx_ffi::activo();
             let ta = self.ent_add(
                 gpu as i32,
                 b"TahoeAccelerator",
                 b"TahoeAccelerator",
-                b"IORegistryEntry IOService IOAccelerator TahoeAccelerator",
+                if rgfx {
+                    b"IORegistryEntry IOService IOAccelerator IOGraphicsAccelerator2 IOAcceleratorES IOGPU TahoeAccelerator"
+                } else {
+                    b"IORegistryEntry IOService IOAccelerator TahoeAccelerator"
+                },
                 b"",
                 PL_SERVICE,
                 true,
@@ -2866,8 +2876,14 @@ impl IoState {
             self.p_str(ta, b"IOClass", b"TahoeAccelerator");
             self.p_str(ta, b"IOProviderClass", b"IOPCIDevice");
             self.p_str(ta, b"IOMatchCategory", b"IOAccelerator");
-            self.p_str(ta, b"MetalPluginName", b"TahoeMetal");
-            self.p_str(ta, b"MetalPluginClassName", b"TahoeMTLDevice");
+            if rgfx {
+                self.p_str(ta, b"MetalPluginName", b"reims-graphics");
+                self.p_str(ta, b"MetalPluginClassName", b"RgfxMetalDevice");
+                self.p_str(ta, b"IOGLBundleName", b"AppleMetalOpenGLRenderer");
+            } else {
+                self.p_str(ta, b"MetalPluginName", b"TahoeMetal");
+                self.p_str(ta, b"MetalPluginClassName", b"TahoeMTLDevice");
+            }
             self.p_str(ta, b"model", b"Tahoe GPU (Vulkan)");
             self.p_num(ta, b"IOAccelIndex", 0, 32);
             self.p_num(ta, b"IOAccelRevision", 2, 32);
@@ -5459,6 +5475,166 @@ fn uc_tahoe_accel(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
     }
 }
 
+/// Rama Metal: `io_connect_method` (2865) del bundle de reims-vgpu (`'RGFX'`) y de la base IOGPU sobre el acelerador.
+///
+/// Se atiende fuera de `IO_LOCK`: `WaitCompletions` se bloquea hasta que la GPU termina trabajo, y las demás llamadas
+/// de IOKit del proceso (de otros hilos) no deben esperar por ella. El candado solo se toma para identificar la
+/// conexión. Devuelve `None` si la llamada no es de este camino.
+fn metodo_rgfx(h: &MachHdr, req: &[u8], rep: &mut [u8]) -> Option<usize> {
+    if h.id != 2865 || !rgfx_ffi::activo() {
+        return None;
+    }
+    let (ctype, ent, si) = {
+        let mut st = IO_LOCK.bloquear();
+        st.io_init();
+        let si = st.obj_idx_by_port(h.remote)?;
+        let obj = st.o[si];
+        if obj.kind != K_CONNECT || obj.closed || obj.ent < 0 || st.e[obj.ent as usize].cls_bytes() != b"TahoeAccelerator" {
+            return None;
+        }
+        (obj.ctype, obj.ent as usize, si)
+    };
+    let tipo = rgfx::tipo_cliente(ctype as u32);
+    if !matches!(tipo, TipoCliente::Rgfx | TipoCliente::Iogpu) {
+        return None;
+    }
+    let mut q = Rq::new(h, req);
+    q.ndr();
+    let selector = q.u32();
+    let nsin = (q.u32() as usize).min(16);
+    let mut sin = [0u64; 16];
+    for slot in sin.iter_mut().take(nsin) {
+        *slot = q.u64();
+    }
+    let inband = q.bytes();
+    let ool_in = q.u64();
+    let ool_in_size = q.u64();
+    let mut want_out = q.u32() as usize;
+    let mut want_sout = q.u32() as usize;
+    let (mut ool_out, mut ool_out_size) = (q.u64(), q.u64());
+    if q.p > q.b.len() {
+        want_out = 4096;
+        want_sout = 16;
+        ool_out = 0;
+        ool_out_size = 0;
+    }
+    let cap_out = want_out.min(4096);
+    let cap_sout = want_sout.min(16);
+    let mut sout = [0u64; 16];
+    let mut outband = [0u8; 4096];
+    let mut uc = UcCall {
+        ent,
+        connect_idx: si,
+        ctype,
+        selector,
+        wake: 0,
+        rref: [0; 8],
+        sin: &sin[..nsin],
+        inband,
+        ool_in,
+        ool_in_size,
+        sout: &mut sout,
+        nsout: cap_sout,
+        outband: &mut outband,
+        noutband: cap_out,
+        ool_out,
+        ool_out_size,
+        ool_out_len: 0,
+        ool_out_varbuf: None,
+    };
+    let r = uc_rgfx(tipo, &mut uc);
+    // SAFETY: lectura de `trace_all`.
+    if unsafe { trace_all != 0 } || (r != 0 && selector != rgfx::SEL_ESPERAR_FINALIZADOS) || io_trace_on() {
+        // SAFETY: formato literal.
+        unsafe { logf_(c"    iokit: <%d> rgfx tipo 0x%x selector 0x%x -> 0x%x\n".as_ptr(), pid_actual(), ctype as u32, selector, r as u32) };
+    }
+    if r != 0 {
+        return Some(rp_err(rep, h, r));
+    }
+    let nout = uc.noutband.min(cap_out);
+    let nsout = uc.nsout.min(cap_sout);
+    let ool_len = uc.ool_out_len.min(uc.ool_out_size);
+    let _ = uc;
+    let mut n0 = reply_begin(rep, h, KERN_SUCCESS);
+    let pad = (nout + 3) & !3;
+    rep[n0..n0 + 4].copy_from_slice(&(nout as u32).to_le_bytes());
+    rep[n0 + 4..n0 + 4 + pad].fill(0);
+    rep[n0 + 4..n0 + 4 + nout].copy_from_slice(&outband[..nout]);
+    n0 += 4 + pad;
+    rep[n0..n0 + 4].copy_from_slice(&(nsout as u32).to_le_bytes());
+    for (i, &val) in sout.iter().enumerate().take(nsout) {
+        rep[n0 + 4 + i * 8..n0 + 12 + i * 8].copy_from_slice(&val.to_le_bytes());
+    }
+    n0 += 4 + nsout * 8;
+    rep[n0..n0 + 8].copy_from_slice(&ool_len.to_le_bytes());
+    Some(n0 + 8)
+}
+
+/// Una llamada de la rama Metal ya identificada (ver `metodo_rgfx`).
+fn uc_rgfx(tipo: TipoCliente, c: &mut UcCall<'_>) -> i32 {
+    let n_salida = c.nsout;
+    c.nsout = 0;
+    let tam_in = if !c.inband.is_empty() { c.inband.len() } else if c.ool_in != 0 { c.ool_in_size as usize } else { 0 };
+    let salida_max = if c.ool_out != 0 { c.ool_out_size } else { c.noutband as u64 };
+    if tipo == TipoCliente::Iogpu {
+        let reg = match rgfx_ffi::registro() {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let mut out = [0u8; TAM_IOGPU_INFO];
+        return match rgfx::respuesta_iogpu(c.selector, c.sin.len(), n_salida, tam_in, salida_max, reg.tam_region, &mut out) {
+            Ok(n) => match c.write_struct_out(&out[..n]) {
+                Ok(()) => 0,
+                Err(e) => e,
+            },
+            Err(e) => {
+                c.noutband = 0;
+                e
+            }
+        };
+    }
+    if tam_in > ESTRUCTURA_MAX || n_salida > ESCALARES {
+        c.noutband = 0;
+        return K_IO_RETURN_BAD_ARGUMENT;
+    }
+    let mut sb = SBuf::new();
+    if tam_in > 0 {
+        // SAFETY: búfer propio de `tam_in` bytes (como mucho 64 KiB); `SBuf` lo libera.
+        let p = unsafe { malloc(tam_in).cast::<u8>() };
+        if p.is_null() {
+            c.noutband = 0;
+            return K_IO_RETURN_NO_MEMORY;
+        }
+        sb.p = p;
+        sb.cap = tam_in;
+        // SAFETY: `p` tiene `tam_in` bytes escribibles.
+        let dst = unsafe { slice::from_raw_parts_mut(p, tam_in) };
+        match c.read_struct_in(dst) {
+            Ok(n) => sb.n = n,
+            Err(e) => {
+                c.noutband = 0;
+                return e;
+            }
+        }
+    }
+    let sin = c.sin;
+    let selector = c.selector;
+    let mut salida = [0u64; ESCALARES];
+    let mut escrito = false;
+    let r = rgfx_ffi::llamar(selector, sin, sb.as_slice(), salida_max, &mut salida, n_salida, &mut |b: &[u8]| {
+        escrito = true;
+        c.write_struct_out(b)
+    });
+    if !escrito {
+        c.noutband = 0;
+    }
+    if r == 0 {
+        c.sout[..n_salida].copy_from_slice(&salida[..n_salida]);
+        c.nsout = n_salida;
+    }
+    r
+}
+
 fn dispatch_uc(st: &mut IoState, cls: &[u8], c: &mut UcCall<'_>) -> Option<i32> {
     if cls == b"AppleGPUWrangler" {
         Some(uc_gpuwrangler(st, c))
@@ -5731,6 +5907,10 @@ fn rp_props(rep: &mut [u8], h: &MachHdr, v: *const Val, xml: bool) -> usize {
 /// Servidor MIG de IOKit (`device.defs`, ids 2800..2890).
 /// Devuelve la longitud escrita en `rep` y fija `*handled = true` si el identificador fue reconocido.
 pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut bool) -> usize {
+    if let Some(n) = metodo_rgfx(h, req, rep) {
+        *handled = true;
+        return n;
+    }
     let mut st = IO_LOCK.bloquear();
     *handled = true;
     st.io_init();
@@ -6382,8 +6562,25 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                 } else {
                     q.ndr();
                     let ctype = q.u32() as i32;
+                    let abrir_rgfx = if st.e[ent as usize].uc
+                        && st.e[ent as usize].cls_bytes() == b"TahoeAccelerator"
+                        && rgfx_ffi::activo()
+                    {
+                        match rgfx::tipo_cliente(ctype as u32) {
+                            TipoCliente::Rgfx => rgfx_ffi::abrir_rgfx(),
+                            TipoCliente::Eventos => {
+                                rgfx_ffi::avisar_eventos();
+                                K_IO_RETURN_UNSUPPORTED
+                            }
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    };
                     if !st.e[ent as usize].uc {
                         rp_port_res(rep, h, 0, K_IO_RETURN_UNSUPPORTED)
+                    } else if abrir_rgfx != 0 {
+                        rp_port_res(rep, h, 0, abrir_rgfx)
                     } else {
                         match st.obj_new(K_CONNECT) {
                             None => rp_port_res(rep, h, 0, K_IO_RETURN_NO_MEMORY),
@@ -6399,6 +6596,15 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
             2816 => {
                 if let Some(si) = self_idx {
                     if st.o[si].kind == K_CONNECT {
+                        let o = st.o[si];
+                        if !o.closed
+                            && o.ent >= 0
+                            && o.ctype as u32 == rgfx::CLIENTE_RGFX
+                            && st.e[o.ent as usize].cls_bytes() == b"TahoeAccelerator"
+                            && rgfx_ffi::activo()
+                        {
+                            rgfx_ffi::cerrar_rgfx();
+                        }
                         st.o[si].closed = true;
                     }
                 }

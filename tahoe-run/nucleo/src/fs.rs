@@ -24,6 +24,12 @@ pub const ROOT_VOLUME_MINOR: u32 = 3; // disk1s1
 pub const LINUX_DISK_MINOR: u32 = 7; // disk2s1
 
 pub const METAL_GUEST: &[u8] = b"/System/Library/Extensions/TahoeMetal.bundle";
+/// El bundle de Metal de reims-vgpu en la rama Metal (`TAHOE_RGFX`): dónde lo instala su kext en macOS y dónde lo
+/// buscaría Metal como extensión del sistema. Ambas rutas llevan a `<TAHOE_METAL>/reims-graphics.bundle`.
+pub const RGFX_GUEST: &[u8] = b"/Library/GPUBundles/reims-graphics.bundle";
+pub const RGFX_GUEST_DATA: &[u8] = b"/System/Volumes/Data/Library/GPUBundles/reims-graphics.bundle";
+pub const RGFX_GUEST_EXT: &[u8] = b"/System/Library/Extensions/reims-graphics.bundle";
+pub const RGFX_BUNDLE: &[u8] = b"/reims-graphics.bundle";
 pub const AUDIO_GUEST: &[u8] = b"/Library/Audio/Plug-Ins/HAL/TahoeAudio.driver";
 pub const AUDIO_DATA_GUEST: &[u8] = b"/System/Volumes/Data/Library/Audio/Plug-Ins/HAL/TahoeAudio.driver";
 pub const LINUX_MOUNT_GUEST: &[u8] = b"/Volumes/Linux";
@@ -278,6 +284,30 @@ pub fn sufijo_metal_anfitrion<'a>(host: &'a [u8], dir: &[u8]) -> Option<&'a [u8]
     } else {
         None
     }
+}
+
+fn sufijo_prefijo<'a>(guest: &'a [u8], pre: &[u8]) -> Option<&'a [u8]> {
+    let n = pre.len();
+    if guest.len() < n || !guest[..n].eq_ignore_ascii_case(pre) {
+        return None;
+    }
+    if guest.len() == n || guest[n] == b'/' { Some(&guest[n..]) } else { None }
+}
+
+/// Si `guest` está dentro de `reims-graphics.bundle` (cualquiera de sus tres rutas en macOS), devuelve el sufijo.
+pub fn sufijo_rgfx_invitado(guest: &[u8]) -> Option<&[u8]> {
+    sufijo_prefijo(guest, RGFX_GUEST)
+        .or_else(|| sufijo_prefijo(guest, RGFX_GUEST_DATA))
+        .or_else(|| sufijo_prefijo(guest, RGFX_GUEST_EXT))
+}
+
+/// Inverso de `sufijo_rgfx_invitado`: si `host` está dentro de `<dir>/reims-graphics.bundle[/...]`, el sufijo.
+pub fn sufijo_rgfx_anfitrion<'a>(host: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
+    if dir.is_empty() {
+        return None;
+    }
+    let rest = host.strip_prefix(dir)?.strip_prefix(RGFX_BUNDLE)?;
+    if rest.is_empty() || rest[0] == b'/' { Some(rest) } else { None }
 }
 
 /// Comprueba prefijo insensible a mayúsculas `/Library/Audio/Plug-Ins/HAL/TahoeAudio.driver[/...]`
@@ -1479,6 +1509,12 @@ mod tests {
             Some(b"/Contents/Info.plist".as_slice())
         );
         assert_eq!(sufijo_metal_invitado(b"/System/Library/Extensions/TahoeMetal.bundle2"), None);
+        assert_eq!(sufijo_rgfx_invitado(b"/Library/GPUBundles/reims-graphics.bundle/Contents/Info.plist"), Some(&b"/Contents/Info.plist"[..]));
+        assert_eq!(sufijo_rgfx_invitado(b"/system/library/extensions/REIMS-GRAPHICS.bundle"), Some(&b""[..]));
+        assert_eq!(sufijo_rgfx_invitado(b"/System/Volumes/Data/Library/GPUBundles/reims-graphics.bundle/x"), Some(&b"/x"[..]));
+        assert_eq!(sufijo_rgfx_invitado(b"/Library/GPUBundles/reims-graphics.bundle2"), None);
+        assert_eq!(sufijo_rgfx_anfitrion(b"/opt/m/reims-graphics.bundle/Contents", b"/opt/m"), Some(&b"/Contents"[..]));
+        assert_eq!(sufijo_rgfx_anfitrion(b"/opt/m/TahoeMetal.bundle", b"/opt/m"), None);
         assert_eq!(
             sufijo_metal_anfitrion(b"/opt/m/TahoeMetal.bundle/a", b"/opt/m"),
             Some(b"/a".as_slice())
