@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Fuentes de la ruta GPU de la rama Metal, cada una en el commit contra el que se hicieron los parches de
+# rgfx/parches (los mismos que fija iDroid en gpu/sources.lock, commit 433de58). Formato: nombre url commit.
+reims-vgpu https://github.com/steelbrain/reims-vgpu abc5591f05303feed659d4236edfdef15c03aec7
+metal2vulkan https://github.com/steelbrain/metal2vulkan 88dec0fc4b5921f9caf891d4cd4775571c7bed53
