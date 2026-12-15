@@ -3,7 +3,7 @@ name = "tahoe-view"
 version = "0.1.0"
 edition = "2021"
 description = "Muestra en una ventana de Linux la pantalla del macOS que corre en tahoe-run"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 winit = "0.30"

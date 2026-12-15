@@ -3,7 +3,7 @@ name = "nucleo"
 version = "0.1.0"
 edition = "2021"
 description = "Partes del núcleo emulado de tahoe-run escritas en Rust (enlazadas como biblioteca estática)"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [lib]
 crate-type = ["staticlib", "rlib"]

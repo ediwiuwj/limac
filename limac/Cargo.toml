@@ -3,7 +3,7 @@ name = "limac"
 version = "0.1.0-alpha.1"
 edition = "2021"
 description = "LiMac unified Neovim-style CLI/TUI (EN/ES) for running macOS 26 (Tahoe) on Linux"
-license = "MIT"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/ediwiuwj/limac"
 
 [[bin]]
