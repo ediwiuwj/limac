@@ -1,0 +1,21 @@
+# Rama Metal: metalprobe por la ruta rgfx (reims-graphics.bundle + gpu-host) en la Recovery de macOS 26
+# Colab CPU estándar (~12 GB; --high-mem no disponible), 16 dic 2026. Revisión 4b94083.
+# Etapa 1: build.sh rc=0, cargo test --lib 208 pasadas, rgfx compilar/probar-host/extraer-bundle rc=0.
+# Etapa 2: simbolos_dsc.py rc=0, gen_tbd rc=0, empaquetar rc=0, gpu-host escuchando con lavapipe.
+
+$ tools/macos-shell.sh -c '/private/var/tmp/metalprobe diag'
+diag rc=2
+diag: falta os_log_copy_formatted_message
+diag: gancho de os_log puesto
+diag: servicio IOAccelerator = 0x3403
+diag: dlopen /System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics: Library not loaded: /System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU
+  Referenced from: /Library/GPUBundles/reims-graphics.bundle/Contents/MacOS/reims-graphics
+  Reason: tried: '/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU' (no such file), '/System/Cryptexes/OS/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU' (no such file), ...
+diag: IOGPUMetalDevice=0x0 RgfxMetalDevice=0x0
+MTLCopyAllDevices: 0 dispositivos
+MTLCreateSystemDefaultDevice: (nil)
+
+# Traza de IOKit (TAHOE_IOKIT): Metal encuentra TahoeAccelerator (MetalPluginName reims-graphics) y lee sus propiedades,
+# pero nunca abre el acelerador: el bundle no carga porque la caché de dyld de la Recovery no trae IOGPU.framework
+# (de ahí sale la clase base IOGPUMetalDevice). gpu-host no recibe ningún cliente.
+# Conclusión: la ruta rgfx necesita el macOS 26 completo (su caché sí trae IOGPU.framework).
