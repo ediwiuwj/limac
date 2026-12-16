@@ -95,6 +95,12 @@ if [ -n "$TAHOE_METAL" ]; then
 	OSK_ENV+=(TAHOE_GPU_SOCK="$TAHOE_GPU_SOCK")
 	[ -n "${TAHOE_METAL_LOG:-}" ] && OSK_ENV+=(TAHOE_METAL_LOG="$TAHOE_METAL_LOG")
 fi
+# Rama Metal: TAHOE_RGFX (socket de gpu-host de iDroid; con @ al principio, socket abstracto) hace que macOS use
+# reims-graphics.bundle de TAHOE_METAL en vez de TahoeMetal.bundle; TAHOE_RGFX_PROGRAMAS lo limita a esos programas.
+if [ -n "${TAHOE_RGFX:-}" ]; then
+	case "$TAHOE_RGFX" in @*) OSK_ENV+=(TAHOE_RGFX="$TAHOE_RGFX") ;; *) OSK_ENV+=(TAHOE_RGFX="$(readlink -f "$TAHOE_RGFX")") ;; esac
+	[ -n "${TAHOE_RGFX_PROGRAMAS:-}" ] && OSK_ENV+=(TAHOE_RGFX_PROGRAMAS="$TAHOE_RGFX_PROGRAMAS")
+fi
 [ -n "${TAHOE_IOKIT:-}" ] && OSK_ENV+=(TAHOE_IOKIT="$TAHOE_IOKIT")
 # Driver de audio HAL (tahoe-audio): carpeta del anfitrión con TahoeAudio.driver; con ella coreaudiod
 # ve el dispositivo «Tahoe Linux Audio» y envía PCM 48 kHz estéreo por TAHOE_AUDIO_SOCK al servidor
