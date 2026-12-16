@@ -213,6 +213,8 @@ trap 'exit 130' INT TERM HUP                       # para que también se limpie
 start_gpu_server() {
 	[ -n "$TAHOE_METAL" ] || return
 	local srv="$TOOLS/../tahoe-gpu/target/release/tahoe-gpu"
+	# con TAHOE_RGFX (rama Metal) el Metal va por gpu-host; tahoe-gpu solo hace falta para programas fuera de TAHOE_RGFX_PROGRAMAS
+	[ -n "${TAHOE_RGFX:-}" ] && [ ! -x "$srv" ] && return
 	if [ ! -x "$srv" ]; then echo "falta $srv: compila tahoe-gpu (cargo build --release)" >&2; return; fi
 	rm -f "$TAHOE_GPU_SOCK"
 	"$srv" servir "$TAHOE_GPU_SOCK" < /dev/null >> "$LOG.gpu" 2>&1 & GPU_SRV=$!
