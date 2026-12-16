@@ -26,6 +26,9 @@ fn describir(d: Id) -> String {
 fn main() {
     // SAFETY: Metal.framework está en la caché de dyld; los símbolos tienen esas firmas.
     unsafe {
+        if std::env::args().nth(1).as_deref() == Some("diag") {
+            diag();
+        }
         let h = dlopen(c"/System/Library/Frameworks/Metal.framework/Metal".as_ptr(), 2);
         if h.is_null() {
             eprintln!("dlopen de Metal: {}", CStr::from_ptr(dlerror()).to_string_lossy());
@@ -868,3 +871,102 @@ fn msaa(d: Id) -> i32 {
     if fallos == 0 { 0 } else { 6 }
 }
 
+
+// ---- Modo `diag`: muestra los mensajes de os_log del proceso y prueba el bundle del acelerador paso a paso. ----
+
+#[repr(C)]
+struct DescGancho {
+    reservado: u64,
+    tam: u64,
+}
+
+#[repr(C)]
+struct BloqueGancho {
+    isa: *const c_void,
+    banderas: i32,
+    reservado: i32,
+    invocar: unsafe extern "C" fn(*const BloqueGancho, u8, *mut c_void),
+    desc: *const DescGancho,
+}
+
+static DESC_GANCHO: DescGancho = DescGancho { reservado: 0, tam: std::mem::size_of::<BloqueGancho>() as u64 };
+static mut COPIAR_MENSAJE: usize = 0;
+
+unsafe extern "C" fn gancho_os_log(_b: *const BloqueGancho, tipo: u8, msg: *mut c_void) {
+    if COPIAR_MENSAJE == 0 || msg.is_null() {
+        return;
+    }
+    let copiar: unsafe extern "C" fn(*mut c_void) -> *mut c_char = std::mem::transmute(COPIAR_MENSAJE);
+    let t = copiar(msg);
+    if !t.is_null() {
+        eprintln!("os_log[{tipo:#x}]: {}", CStr::from_ptr(t).to_string_lossy());
+    }
+}
+
+unsafe fn simbolo(h: *mut c_void, s: &CStr) -> *mut c_void {
+    let p = dlsym(h, s.as_ptr());
+    if p.is_null() {
+        eprintln!("diag: falta {}", s.to_string_lossy());
+    }
+    p
+}
+
+unsafe fn diag() {
+    let rtld_default = -2isize as *mut c_void;
+    let fijar = simbolo(rtld_default, c"os_log_set_hook");
+    COPIAR_MENSAJE = simbolo(rtld_default, c"os_log_copy_formatted_message") as usize;
+    let global = simbolo(rtld_default, c"_NSConcreteGlobalBlock");
+    if !fijar.is_null() && !global.is_null() {
+        let b = Box::leak(Box::new(BloqueGancho {
+            isa: global,
+            banderas: 1 << 28,
+            reservado: 0,
+            invocar: gancho_os_log,
+            desc: &DESC_GANCHO,
+        }));
+        let fijar: unsafe extern "C" fn(u8, *const BloqueGancho) -> *const c_void = std::mem::transmute(fijar);
+        fijar(2, b);
+        eprintln!("diag: gancho de os_log puesto");
+    }
+    let io = dlopen(c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(), 2);
+    let coincidir = simbolo(io, c"IOServiceMatching");
+    let obtener = simbolo(io, c"IOServiceGetMatchingService");
+    let mut svc: u32 = 0;
+    if !coincidir.is_null() && !obtener.is_null() {
+        let coincidir: unsafe extern "C" fn(*const c_char) -> *mut c_void = std::mem::transmute(coincidir);
+        let obtener: unsafe extern "C" fn(u32, *mut c_void) -> u32 = std::mem::transmute(obtener);
+        svc = obtener(0, coincidir(c"IOAccelerator".as_ptr()));
+    }
+    eprintln!("diag: servicio IOAccelerator = {svc:#x}");
+    for ruta in [
+        c"/System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics",
+        c"/Library/GPUBundles/reims-graphics.bundle/Contents/MacOS/reims-graphics",
+    ] {
+        let h = dlopen(ruta.as_ptr(), 2);
+        if h.is_null() {
+            eprintln!("diag: dlopen {}: {}", ruta.to_string_lossy(), CStr::from_ptr(dlerror()).to_string_lossy());
+        } else {
+            eprintln!("diag: dlopen {}: bien", ruta.to_string_lossy());
+            break;
+        }
+    }
+    let base = objc::objc_getClass(c"IOGPUMetalDevice".as_ptr());
+    let cls = objc::objc_getClass(c"RgfxMetalDevice".as_ptr());
+    eprintln!("diag: IOGPUMetalDevice={base:?} RgfxMetalDevice={cls:?}");
+    if cls.is_null() || svc == 0 {
+        return;
+    }
+    let mut c = cls;
+    while !c.is_null() {
+        eprintln!("diag:   clase {}", objc::nombre_clase(c));
+        c = objc::class_getSuperclass(c);
+    }
+    let o: Id = objc::m0(cls, "alloc");
+    let d: Id = objc::m1(o, "initWithAcceleratorPort:", svc);
+    eprintln!("diag: [RgfxMetalDevice initWithAcceleratorPort:] = {}", describir(d));
+    if d.is_null() && !base.is_null() {
+        let o: Id = objc::m0(base, "alloc");
+        let d: Id = objc::m1(o, "initWithAcceleratorPort:", svc);
+        eprintln!("diag: [IOGPUMetalDevice initWithAcceleratorPort:] = {d:?}");
+    }
+}
