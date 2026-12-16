@@ -6,6 +6,8 @@ Apple: el driver Metal (`tahoe-metal`) y herramientas de prueba.
 1. `rustup target add x86_64-apple-darwin` (la biblioteca estándar de Rust para macOS).
 2. Descripciones de las bibliotecas de macOS, sacadas de la caché de dyld de tu copia (no se sube nada de Apple):
    `python3 tools/macos-rs/gen_tbd.py ~/.cache/tahoe-syms/<caché> ~/.cache/tahoe-tbd`
+   Los listados de `~/.cache/tahoe-syms/<caché>` salen de `ipsw` (vía `tools/diag/sym.py`) o, sin `ipsw`, de
+   `python3 tools/macos-rs/simbolos_dsc.py --raiz <raíz de macOS>`, que lee la caché de dyld directamente.
 3. En el proyecto, `.cargo/config.toml`:
    ```toml
    [target.x86_64-apple-darwin]

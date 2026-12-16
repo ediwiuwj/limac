@@ -3702,7 +3702,7 @@ fn exec_common(
     let av0 = unsafe { CStr::from_ptr(av.read()) }.to_bytes();
     push_owned(env_var_alloc(b"TAHOE_ARGV0", av0));
 
-    const PROPAGAR: [&[u8]; 19] = [
+    const PROPAGAR: [&[u8]; 21] = [
         b"TAHOE_PORTS",
         b"TAHOE_PORTS_OWNER",
         b"TAHOE_LOGFILE",
@@ -3714,6 +3714,9 @@ fn exec_common(
         b"TAHOE_METAL",
         b"TAHOE_GPU_SOCK",
         b"TAHOE_METAL_LOG",
+        // Rama Metal: socket de gpu-host y lista de programas que usan reims-graphics.bundle
+        b"TAHOE_RGFX",
+        b"TAHOE_RGFX_PROGRAMAS",
         b"TAHOE_AUDIO",
         b"TAHOE_AUDIO_SOCK",
         b"TAHOE_AUDIO_LOG",
