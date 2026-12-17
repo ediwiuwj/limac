@@ -1,0 +1,98 @@
+# metalprobe por rgfx sobre macOS 26.7.4 (25G429) completo, Colab CPU x86_64 Standard (12 GB RAM), Thu Dec 17 01:50:46 AM UTC 2026
+# rama Metal 74b2b68; lavapipe /usr/share/vulkan/icd.d/lvp_icd.json
+## cryptex (paso E: carve de la caché dyld, ipsw de macOS dentro de tahoe-run, 7zz, LZBITMAP)
+dyld_shared_cache_x86_64h.06 1000456192
+sin nombre: .../Preboot/Cryptexes/OS/System/Library/dyld/carve-01-66713142b5bf35658e73f624249967f4 26427392
+sin nombre: .../Preboot/Cryptexes/OS/System/Library/dyld/carve-02-f90cde07915d348babf3ef2b9d5747cc 3309568
+dyld_shared_cache_x86_64h 888963072
+dyld_shared_cache_x86_64h.01 804814848
+dyld_shared_cache_x86_64h.02 778780672
+dyld_shared_cache_x86_64h.03 796835840
+dyld_shared_cache_x86_64h.04 697204736
+dyld_shared_cache_x86_64h.05 823689216
+rc_system=0
+   • Extracting system Cryptex
+rc_app=0
+   • Extracting app Cryptex
+cryptex-system-x86_64.dmg 2524971008
+cryptex-app.dmg 52428800
+rc_gcc=0
+rc7z=2
+Cryptexes/OS sidecars: 3272
+tipo 14: 3272
+fallidos: 0, tipos sin soporte: 0
+rc_zbm=0
+restantes: 0
+rc7z=2
+Cryptexes/App sidecars: 1392
+tipo 14: 1392
+fallidos: 0, tipos sin soporte: 0
+rc_zbm=0
+restantes: 0
+decmpfs sin rehacer: 0
+Data       : 1113169920 bytes (1.04 GiB)
+Preboot    : 6129909760 bytes (5.71 GiB)
+rc_volsize=0
+0000000   d   y   l   d   _   v   1       x   8   6   _   6   4   h  \0
+-rwxr-xr-x 1 root root 421312 Dec 17 01:34 .../Preboot/Cryptexes/OS/usr/lib/libLaunchServicesSupport.dylib
+5.7G	.../Preboot/Cryptexes/OS
+52M	.../Preboot/Cryptexes/App
+=== FIN PASO E
+## metalprobe (paso D)
+/root/.cache/tahoe-syms/dyld_shared_cache_x86_64h-34fc8000: 3625 imágenes
+simbolos rc=0
+IOGPU.txt
+libAppleParavirtCompilerPluginIOGPUFamily.dylib.txt
+/root/.cache/tahoe-tbd: libSystem (9550 símbolos), libobjc (407)
+tbd rc=0
+empaquetar rc=0
+=== metalprobe diag
+rc=0
+diag: falta os_log_copy_formatted_message
+diag: gancho de os_log puesto
+diag: servicio IOAccelerator = 0x3403
+diag: dlopen /System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics: bien
+diag: IOGPUMetalDevice=0x7ff943389178 RgfxMetalDevice=0x78811d7184b0
+diag:   clase RgfxMetalDevice
+diag:   clase IOGPUMetalDevice
+diag:   clase _MTLDevice
+diag:   clase NSObject
+diag: [RgfxMetalDevice initWithAcceleratorPort:] = RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+=== metalprobe
+rc=0
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+=== metalprobe computo
+rc=0
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+función: SetValueFloat
+pipeline: ancho SIMD 32
+command buffer: estado 4; valores[0]=3.5 valores[999]=3.5 valores[1000]=0
+cómputo: CORRECTO; copia (blit): CORRECTA
+=== FIN PASO D
+## gpu-host
+gpu-host: listening on /content/rgfx.sock
+gpu-host: client 1 opened (74851 tahoe-run)
+gpu-host: client 1: context 1 at unit 0 (1 units)
+gpu-host: client 1: op 4 selector 0x107 -> 0xe00002eb
+gpu-host: client 1: op 4 selector 0x107 -> 0xe00002cd
+gpu-host: context 1 closed (0 queues, 0 blocks)
+gpu-host: client 1 gone (74851 tahoe-run)
+gpu-host: client 2 opened (74914 tahoe-run)
+gpu-host: client 2: context 2 at unit 1 (1 units)
+gpu-host: client 2: op 4 selector 0x107 -> 0xe00002eb
+gpu-host: context 2 closed (0 queues, 0 blocks)
+gpu-host: client 2 gone (74914 tahoe-run)
+gpu-host: client 3 opened (74956 tahoe-run)
+gpu-host: client 3: context 3 at unit 2 (1 units)
+gpu-host: client 3: op 4 selector 0x107 -> 0xe00002cd
+gpu-host: context 3 closed (1 queues, 3 blocks)
+gpu-host: client 3 gone (74956 tahoe-run)
+reims-vgpu: passes over 991.2 s: 0 passes, 0 restarts (0 skipped), 0 in-pass barriers, 0 in-place reads, 0 shadow copies (0.0 MiB), 0 plane copies (0.0 MiB), 0 resolves, GPU 0.0 ms
+gpu-host: quiesced (not clean)
