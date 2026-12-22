@@ -1,0 +1,68 @@
+# metalprobe por rgfx sobre macOS completo, máquina Cursor (Ubuntu 24.04 x86_64, lavapipe), Tue Dec 22 10:44:15 PM UTC 2026
+# rama Metal 231ffed + puerto de eventos 'RGSE' en el núcleo + prueba memoria con reglas para cualquier GPU
+# Resumen de salidas (extracto del log completo de la máquina):
+=== tahoe-run/build.sh
+rc_build=0
+=== cargo test --lib --locked (tahoe-run/nucleo)
+test result: ok. 208 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+warning: `nucleo` (lib test) generated 17 warnings
+=== metalprobe diag
+--- salida=0
+=== metalprobe 
+--- salida=0
+=== metalprobe computo
+cómputo: CORRECTO; copia (blit): CORRECTA
+--- salida=0
+=== metalprobe render
+render: CORRECTO
+--- salida=0
+=== metalprobe profundidad
+profundidad: 0 fallos
+--- salida=0
+=== metalprobe msaa
+msaa: 0 fallos
+--- salida=0
+=== metalprobe memoria
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+  ok    heapBufferSizeAndAlign(1000) = MTLSizeAndAlign { size: 1000, align: 256 }
+  PEND  heapBufferSizeAndAlign: tamaño múltiplo de la alineación (MTLSizeAndAlign { size: 1000, align: 256 })
+  ok    heapTextureSizeAndAlign(64×64 RGBA8) = MTLSizeAndAlign { size: 16384, align: 64 }
+  ok    minimumLinearTextureAlignmentForPixelFormat(BGRA8) = 64
+  ok    minimumTextureBufferAlignmentForPixelFormat(BGRA8) = 4
+  ok    heap.protectionOptions = 0
+  ok    dos buffers del heap
+  ok    -[buffer heap] es el heap
+  ok    heap automático: heapOffset 0 y 0
+  ok    usedSize 2000
+  ok    maxAvailableSizeWithAlignment: 63488
+  ok    textura del heap (heapOffset 0)
+  ok    usedSize con la textura 18384
+  ok    soltar un buffer libera su sitio (18484 -> 18384)
+  ok    un buffer del dispositivo no tiene heap
+  ok    currentAllocatedSize 69632
+  ok    heap de colocación
+  ok    heap de colocación: buffer en 0 (heapOffset Some(0))
+  ok    heap de colocación: buffer en 1024 (heapOffset Some(1024))
+  ok    heap de colocación: textura en 2048 (heapOffset Some(2048))
+  ok    newFence
+  ok    newSharedEvent
+  ok    dos blits con fence: los datos llegan
+  ok    encodeSignalEvent: deja 5
+  ok    el oyente de 9 no oye 7
+  ok    waitUntilSignaledValue:7
+  ok    waitUntilSignaledValue:8 se agota
+  ok    el oyente oye 9 (9)
+  ok    encodeWaitForEvent: con el valor ya puesto
+  ok    newSharedEventHandle
+  ok    newSharedEventWithHandle: hereda valor (9)
+  ok    señalar por el handle se ve en el evento original (15)
+  PEND  NSKeyedArchiver de MTLSharedEventHandle (sin él no se prueba entre procesos)
+  ok    makeAliasable libera su sitio (18384 -> 17384)
+  PEND  newResidencySetWithDescriptor:error:
+memoria: CORRECTO, 3 pendientes conocidos
+--- salida=0
+=== gpu-host
+gpu-host: context 7: event 0x70000000022 is port 1's (status 0)
+=== FIN REVISION

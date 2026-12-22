@@ -75,5 +75,22 @@ Falta:
 - probarlo de punta a punta con la raíz de macOS (una app Metal real con el bundle);
 - IOSurface en su sitio (la "surface RAM" del anfitrión): hoy el bloque de superficie 0x109 devuelve lo que diga
   gpu-host, y las superficies de TahoeAccelerator siguen siendo las de LiMac;
-- eventos compartidos ('RGSE'): el cliente se rechaza con un aviso;
+- eventos compartidos entre procesos: el puerto ('RGSE') ya se abre, exporta e importa en gpu-host dentro del mismo
+  proceso, pero otro proceso que reciba el puerto aún no sabe a qué evento corresponde;
+- soltar ese puerto cuando el bundle solo hace `mach_port_deallocate` (sin `IOServiceClose`): el nombre se queda en
+  gpu-host hasta que este termina, y la entrada del puerto hasta que muere el proceso;
 - mostrar cuadros desde gpu-host en Linux (`display_out.hpp` es un stub; los muestra tahoe-run).
+
+## Pendientes conocidos del bundle
+
+`metalprobe memoria` los marca `PEND` y no los cuenta como fallos. No son errores de LiMac: el driver los hace a
+propósito, según las fuentes de reims-vgpu en el commit fijado (`guest/bundle/src`).
+
+| Qué | Dónde | Por qué |
+|---|---|---|
+| `heapBufferSizeAndAlignWithLength:` da el largo sin redondear (1000, no 1024) | `RgfxHeapSizes.hpp` | su propia prueba (`test_heap_sizes`) lo exige así; en Apple el tamaño sale múltiplo de 256 |
+| `newResidencySetWithDescriptor:` da nil en x86_64 | `RgfxResidencySet.h` | imita a las Mac con GPU AMD e Intel, que también dan nil |
+| `NSKeyedArchiver` no acepta el handle de un evento compartido | clase `MTLSharedEventHandle` de Apple | el handle de Apple solo se codifica por NSXPC, también en una Mac |
+
+El bundle no se parchea en binario. Compilarlo desde las fuentes pide el SDK de macOS y las herramientas de Apple, que
+nunca se suben al repositorio; no se ha probado.
