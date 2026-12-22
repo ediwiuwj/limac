@@ -30,6 +30,18 @@ pub const OP_HELLO: u32 = 1;
 pub const OP_OPEN: u32 = 2;
 pub const OP_ATTACH: u32 = 3;
 pub const OP_METHOD: u32 = 4;
+/// Un puerto de evento compartido (`kEventPort`): la respuesta trae el nombre en `salida[0]`.
+pub const OP_PUERTO_EVENTO: u32 = 5;
+/// Export del puerto (`kEventExport`): nombre, contexto, id del evento y cola de escucha.
+pub const OP_EXPORTAR_EVENTO: u32 = 6;
+/// Import del puerto (`kEventImport`): las mismas entradas; estado y valor señalizado.
+pub const OP_IMPORTAR_EVENTO: u32 = 7;
+/// Nadie retiene el puerto (`kEventUnname`): el nombre va en `entrada[0]`.
+pub const OP_SOLTAR_EVENTO: u32 = 8;
+
+/// Selectores del cliente `'RGSE'` (el kext, `kRgfxSharedEventMethodExport` / `Import`).
+pub const SEL_EVENTO_EXPORTAR: u32 = 10;
+pub const SEL_EVENTO_IMPORTAR: u32 = 11;
 
 /// Registro del dispositivo (`"IGDV"`) que precede a la información del dispositivo en la respuesta de `kHello`.
 pub const MAGIA_REGISTRO: u32 = 0x5644_4749;
@@ -65,7 +77,7 @@ pub enum TipoCliente {
     Rgfx,
     /// El cliente de la base `IOGPUMetalDevice`: dos respuestas fijas.
     Iogpu,
-    /// Puertos de eventos compartidos entre procesos (aún sin implementar en LiMac).
+    /// Puerto de un evento compartido (`'RGSE'`): export e import van al anfitrión.
     Eventos,
     Otro,
 }
@@ -124,6 +136,21 @@ impl Peticion {
             n_salida: n_salida as u32,
             tam_estructura: tam_estructura as u32,
             salida_max,
+            ..Default::default()
+        };
+        p.entrada[..entrada.len()].copy_from_slice(entrada);
+        Ok(p)
+    }
+
+    /// Una operación que no es un método del cliente (`kEventPort`, export, import, unname).
+    pub fn operacion(op: u32, entrada: &[u64], n_salida: usize) -> Result<Self, i32> {
+        if entrada.len() > ESCALARES || n_salida > ESCALARES {
+            return Err(K_IO_RETURN_BAD_ARGUMENT);
+        }
+        let mut p = Peticion {
+            op,
+            n_entrada: entrada.len() as u32,
+            n_salida: n_salida as u32,
             ..Default::default()
         };
         p.entrada[..entrada.len()].copy_from_slice(entrada);

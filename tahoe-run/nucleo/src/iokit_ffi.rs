@@ -40,7 +40,7 @@ use super::mach_mig;
 use super::rgfx::{self, ESCALARES, ESTRUCTURA_MAX, TAM_IOGPU_INFO, TipoCliente};
 use super::rgfx_ffi;
 use super::runtime_ffi::{
-    Cerrojo, KO_IOSURFACE, __errno_location, alloc_port, escribir_invitado, getpid, kobj_free, kobj_lookup,
+    Cerrojo, KO_IOSURFACE, KO_RGFX_PUERTO, __errno_location, alloc_port, escribir_invitado, getpid, kobj_free, kobj_lookup,
     kobj_make, leer_invitado, logf_, trace_all, trace_file_on,
 };
 
@@ -1622,6 +1622,10 @@ struct IoObj {
     rref: [u64; 8],
     nref: usize,
     ctype: i32,
+    /// Nombre del puerto `'RGSE'` en el anfitrión; 0 si no es un evento compartido.
+    evento: u64,
+    /// Proceso que abrió el puerto `'RGSE'`: un hijo de `fork` hereda la tabla, pero no lo suelta.
+    evento_pid: i32,
     closed: bool,
     dp_pipe_idx: u32,
     dp_tx_seq: u32,
@@ -1647,6 +1651,8 @@ impl IoObj {
             rref: [0; 8],
             nref: 0,
             ctype: 0,
+            evento: 0,
+            evento_pid: 0,
             closed: false,
             dp_pipe_idx: 0,
             dp_tx_seq: 0,
@@ -5484,7 +5490,7 @@ fn metodo_rgfx(h: &MachHdr, req: &[u8], rep: &mut [u8]) -> Option<usize> {
     if h.id != 2865 || !rgfx_ffi::activo() {
         return None;
     }
-    let (ctype, ent, si) = {
+    let (ctype, ent, si, evento) = {
         let mut st = IO_LOCK.bloquear();
         st.io_init();
         let si = st.obj_idx_by_port(h.remote)?;
@@ -5492,10 +5498,10 @@ fn metodo_rgfx(h: &MachHdr, req: &[u8], rep: &mut [u8]) -> Option<usize> {
         if obj.kind != K_CONNECT || obj.closed || obj.ent < 0 || st.e[obj.ent as usize].cls_bytes() != b"TahoeAccelerator" {
             return None;
         }
-        (obj.ctype, obj.ent as usize, si)
+        (obj.ctype, obj.ent as usize, si, obj.evento)
     };
     let tipo = rgfx::tipo_cliente(ctype as u32);
-    if !matches!(tipo, TipoCliente::Rgfx | TipoCliente::Iogpu) {
+    if !matches!(tipo, TipoCliente::Rgfx | TipoCliente::Iogpu | TipoCliente::Eventos) {
         return None;
     }
     let mut q = Rq::new(h, req);
@@ -5542,7 +5548,7 @@ fn metodo_rgfx(h: &MachHdr, req: &[u8], rep: &mut [u8]) -> Option<usize> {
         ool_out_len: 0,
         ool_out_varbuf: None,
     };
-    let r = uc_rgfx(tipo, &mut uc);
+    let r = if tipo == TipoCliente::Eventos { uc_evento(evento, &mut uc) } else { uc_rgfx(tipo, &mut uc) };
     // SAFETY: lectura de `trace_all`.
     if unsafe { trace_all != 0 } || (r != 0 && selector != rgfx::SEL_ESPERAR_FINALIZADOS) || io_trace_on() {
         // SAFETY: formato literal.
@@ -5568,6 +5574,40 @@ fn metodo_rgfx(h: &MachHdr, req: &[u8], rep: &mut [u8]) -> Option<usize> {
     n0 += 4 + nsout * 8;
     rep[n0..n0 + 8].copy_from_slice(&ool_len.to_le_bytes());
     Some(n0 + 8)
+}
+
+/// Export (selector 10) o import (selector 11) de un puerto `'RGSE'`. El nombre lo dio el anfitrión
+/// al abrir el cliente; las tres entradas son el contexto, el id del evento y la cola de escucha.
+fn uc_evento(nombre: u64, c: &mut UcCall<'_>) -> i32 {
+    let n_salida = c.nsout;
+    c.nsout = 0;
+    if nombre == 0 {
+        return K_IO_RETURN_UNSUPPORTED;
+    }
+    if c.sin.len() != 3 {
+        return K_IO_RETURN_BAD_ARGUMENT;
+    }
+    let (ctx, evento, cola) = (c.sin[0], c.sin[1], c.sin[2]);
+    match c.selector {
+        rgfx::SEL_EVENTO_EXPORTAR if n_salida >= 1 => match rgfx_ffi::exportar_evento(nombre, ctx, evento, cola) {
+            Ok(estado) => {
+                c.sout[0] = estado;
+                c.nsout = 1;
+                0
+            }
+            Err(e) => e,
+        },
+        rgfx::SEL_EVENTO_IMPORTAR if n_salida >= 2 => match rgfx_ffi::importar_evento(nombre, ctx, evento, cola) {
+            Ok((estado, valor)) => {
+                c.sout[0] = estado;
+                c.sout[1] = valor;
+                c.nsout = 2;
+                0
+            }
+            Err(e) => e,
+        },
+        _ => K_IO_RETURN_UNSUPPORTED,
+    }
 }
 
 /// Una llamada de la rama Metal ya identificada (ver `metodo_rgfx`).
@@ -6562,16 +6602,20 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                 } else {
                     q.ndr();
                     let ctype = q.u32() as i32;
+                    let mut evento_nombre = 0u64;
                     let abrir_rgfx = if st.e[ent as usize].uc
                         && st.e[ent as usize].cls_bytes() == b"TahoeAccelerator"
                         && rgfx_ffi::activo()
                     {
                         match rgfx::tipo_cliente(ctype as u32) {
                             TipoCliente::Rgfx => rgfx_ffi::abrir_rgfx(),
-                            TipoCliente::Eventos => {
-                                rgfx_ffi::avisar_eventos();
-                                K_IO_RETURN_UNSUPPORTED
-                            }
+                            TipoCliente::Eventos => match rgfx_ffi::abrir_puerto_evento() {
+                                Ok(nombre) => {
+                                    evento_nombre = nombre;
+                                    0
+                                }
+                                Err(e) => e,
+                            },
                             _ => 0,
                         }
                     } else {
@@ -6583,10 +6627,24 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                         rp_port_res(rep, h, 0, abrir_rgfx)
                     } else {
                         match st.obj_new(K_CONNECT) {
-                            None => rp_port_res(rep, h, 0, K_IO_RETURN_NO_MEMORY),
+                            None => {
+                                if evento_nombre != 0 {
+                                    rgfx_ffi::soltar_puerto_evento(evento_nombre);
+                                }
+                                rp_port_res(rep, h, 0, K_IO_RETURN_NO_MEMORY)
+                            }
                             Some(ci) => {
                                 st.o[ci].ent = ent;
                                 st.o[ci].ctype = ctype;
+                                st.o[ci].evento = evento_nombre;
+                                if evento_nombre != 0 {
+                                    // El bundle solo acepta el puerto si `mach_port_type` dice
+                                    // derecho de envío y no de recepción (rgfxSendRightOnly).
+                                    // SAFETY: `getpid` no tiene precondiciones.
+                                    let yo = unsafe { getpid() };
+                                    st.o[ci].evento_pid = yo;
+                                    crate::port_ffi::kobj_bind(st.o[ci].port, KO_RGFX_PUERTO, yo);
+                                }
                                 rp_port_res(rep, h, st.o[ci].port, 0)
                             }
                         }
@@ -6597,13 +6655,19 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                 if let Some(si) = self_idx {
                     if st.o[si].kind == K_CONNECT {
                         let o = st.o[si];
-                        if !o.closed
-                            && o.ent >= 0
-                            && o.ctype as u32 == rgfx::CLIENTE_RGFX
-                            && st.e[o.ent as usize].cls_bytes() == b"TahoeAccelerator"
-                            && rgfx_ffi::activo()
-                        {
-                            rgfx_ffi::cerrar_rgfx();
+                        if !o.closed && o.ent >= 0 && st.e[o.ent as usize].cls_bytes() == b"TahoeAccelerator" && rgfx_ffi::activo() {
+                            if o.ctype as u32 == rgfx::CLIENTE_RGFX {
+                                rgfx_ffi::cerrar_rgfx();
+                            } else if o.ctype as u32 == rgfx::CLIENTE_EVENTOS
+                                && o.evento != 0
+                                // SAFETY: `getpid` no tiene precondiciones.
+                                && o.evento_pid == unsafe { getpid() }
+                            {
+                                rgfx_ffi::soltar_puerto_evento(o.evento);
+                                // SAFETY: `o.port` es el nombre registrado con `kobj_bind`.
+                                unsafe { kobj_free(o.port) };
+                                st.o[si].evento = 0;
+                            }
                         }
                         st.o[si].closed = true;
                     }

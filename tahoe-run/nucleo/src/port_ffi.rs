@@ -39,7 +39,7 @@ use super::port::{
     port_get_refs_calc, port_pack_attributes, port_type_bits, rmap_reservar, vfs_event_msg,
 };
 use super::runtime_ffi::{
-    Cerrojo, Ctx, KO_FILEPORT, KO_IOSURFACE, KO_THREAD, __errno_location, access, ctx_arg,
+    Cerrojo, Ctx, KO_FILEPORT, KO_IOSURFACE, KO_RGFX_PUERTO, KO_THREAD, __errno_location, access, ctx_arg,
     escribir_invitado, escribir_u32, escribir_u64, fd_hi, getpid, leer_invitado, leer_u32, logf_,
     mach_trace, reg_bsd, reg_mach, trace_all, trace_file_on,
 };
@@ -4303,7 +4303,8 @@ unsafe fn kobj_reclaim_locked(s: *mut Shm) -> c_int {
         let kp = unsafe { addr_of_mut!((*s).kobjs).cast::<Skobj>().add(i) };
         let k = unsafe { kp.read() };
         let ty = c_int::from(k.kind);
-        if k.name == 0 || (ty != KO_TASK && ty != KO_TASK_NAME && ty != KO_THREAD && ty != KO_FILEPORT)
+        if k.name == 0
+            || (ty != KO_TASK && ty != KO_TASK_NAME && ty != KO_THREAD && ty != KO_FILEPORT && ty != KO_RGFX_PUERTO)
         {
             continue;
         }
@@ -4404,6 +4405,48 @@ pub extern "C" fn kobj_make(kind: c_int, pid: i32) -> u32 {
     };
     unlock(s);
     r
+}
+
+/// Registra `name` (ya asignado con `alloc_port`) como objeto del núcleo `kind`. `mach_port_type`
+/// lo ve como derecho de envío, que es lo que un user client tiene en la tarea.
+#[no_mangle]
+pub extern "C" fn kobj_bind(name: u32, kind: c_int, pid: i32) -> c_int {
+    if name == 0 {
+        return 0;
+    }
+    let s = lock();
+    // SAFETY: `shm->lk` está tomado.
+    let ok = unsafe {
+        let mut puesto = false;
+        for i in 0..MAXKOBJ {
+            let kp = addr_of_mut!((*s).kobjs).cast::<Skobj>().add(i);
+            if addr_of!((*kp).name).read() == name {
+                puesto = true;
+                break;
+            }
+        }
+        if !puesto {
+            for pass in 0..2 {
+                if pass == 1 && kobj_reclaim_locked(s) == 0 {
+                    break;
+                }
+                for i in 0..MAXKOBJ {
+                    let kp = addr_of_mut!((*s).kobjs).cast::<Skobj>().add(i);
+                    if addr_of!((*kp).name).read() == 0 {
+                        kp.write(Skobj { name, kind: kind as u16, pid });
+                        puesto = true;
+                        break;
+                    }
+                }
+                if puesto {
+                    break;
+                }
+            }
+        }
+        puesto
+    };
+    unlock(s);
+    c_int::from(ok)
 }
 
 #[no_mangle]

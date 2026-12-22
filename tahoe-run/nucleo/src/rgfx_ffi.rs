@@ -23,9 +23,10 @@ use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use super::iokit::{K_IO_RETURN_BAD_ARGUMENT, K_IO_RETURN_NO_MEMORY, K_IO_RETURN_UNSUPPORTED};
 use super::rgfx::{
-    Bloques, ESCALARES, ESTRUCTURA_MAX, ErrorRegistro, OP_ATTACH, OP_HELLO, OP_OPEN, Peticion, Registro,
-    Respuesta, SEL_ABRIR_CONTEXTO, SEL_ESPERAR_FINALIZADOS, SEL_LIBERAR, TAM_PETICION, TAM_RESPUESTA,
-    bloque_valido, direccion_unix, leer_registro, programa_permitido,
+    Bloques, ESCALARES, ESTRUCTURA_MAX, ErrorRegistro, OP_ATTACH, OP_EXPORTAR_EVENTO, OP_HELLO, OP_IMPORTAR_EVENTO,
+    OP_OPEN, OP_PUERTO_EVENTO, OP_SOLTAR_EVENTO, Peticion, Registro, Respuesta, SEL_ABRIR_CONTEXTO,
+    SEL_ESPERAR_FINALIZADOS, SEL_LIBERAR, TAM_PETICION, TAM_RESPUESTA, bloque_valido, direccion_unix, leer_registro,
+    programa_permitido,
 };
 use super::runtime_ffi::{Cerrojo, FD_INTERNAL_BASE, __errno_location, getpid, logf_};
 
@@ -121,7 +122,6 @@ struct Estado {
     ocupadas: [c_int; MAX_OCUPADAS],
     nocupadas: usize,
     bloques: Bloques<MAX_BLOQUES>,
-    avisado_eventos: bool,
 }
 
 impl Estado {
@@ -140,7 +140,6 @@ impl Estado {
             ocupadas: [-1; MAX_OCUPADAS],
             nocupadas: 0,
             bloques: Bloques::nueva(),
-            avisado_eventos: false,
         }
     }
 
@@ -485,15 +484,68 @@ pub(crate) fn cerrar_rgfx() {
     st.soltar_ventana();
 }
 
-/// Aviso único: los eventos compartidos entre procesos (`'RGSE'`) aún no están en LiMac.
-pub(crate) fn avisar_eventos() {
-    let mut st = RGFX.bloquear();
-    st.propio();
-    if !st.avisado_eventos {
-        st.avisado_eventos = true;
-        // SAFETY: formato literal.
-        unsafe { logf_(c"    rgfx: <%d> eventos compartidos ('RGSE') aún sin implementar\n".as_ptr(), getpid()) };
+/// Una operación que no es un método (`kEventPort`, export, import, unname). El cliente `'RGFX'`
+/// de este proceso ya está abierto: el bundle pide el puerto después de crear el dispositivo.
+fn pedir_op(op: u32, entrada: &[u64], n_salida: usize, salida: &mut [u64]) -> i32 {
+    let pet = match Peticion::operacion(op, entrada, n_salida) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let mut generacion = 0u32;
+    let fd = match tomar_conexion(&mut generacion) {
+        Ok(fd) => fd,
+        Err(e) => return e,
+    };
+    let mut buf = [0u8; TAM_RESPUESTA];
+    let respuesta = intercambiar(fd, &pet, &[], &mut buf, None);
+    devolver_conexion(fd, generacion, respuesta.is_some());
+    let Some((r, _)) = respuesta else {
+        return K_IO_RETURN_ABORTED;
+    };
+    if r.resultado != 0 {
+        return r.resultado;
     }
+    for (o, v) in salida.iter_mut().zip(r.salida.iter()).take(n_salida) {
+        *o = *v;
+    }
+    0
+}
+
+/// Un nombre nuevo de puerto de evento compartido (`kEventPort`). El anfitrión lo guarda hasta
+/// [`soltar_puerto_evento`].
+pub(crate) fn abrir_puerto_evento() -> Result<u64, i32> {
+    let mut salida = [0u64; 1];
+    let r = pedir_op(OP_PUERTO_EVENTO, &[], 1, &mut salida);
+    if r != 0 {
+        return Err(r);
+    }
+    if salida[0] == 0 {
+        return Err(K_IO_RETURN_NO_MEMORY);
+    }
+    Ok(salida[0])
+}
+
+/// Export del puerto `nombre` (`kEventExport`): el estado que contestó el dispositivo.
+pub(crate) fn exportar_evento(nombre: u64, contexto: u64, evento: u64, cola: u64) -> Result<u64, i32> {
+    let mut salida = [0u64; 1];
+    let r = pedir_op(OP_EXPORTAR_EVENTO, &[nombre, contexto, evento, cola], 1, &mut salida);
+    if r != 0 { Err(r) } else { Ok(salida[0]) }
+}
+
+/// Import del puerto `nombre` (`kEventImport`): el estado y el valor señalizado.
+pub(crate) fn importar_evento(nombre: u64, contexto: u64, evento: u64, cola: u64) -> Result<(u64, u64), i32> {
+    let mut salida = [0u64; 2];
+    let r = pedir_op(OP_IMPORTAR_EVENTO, &[nombre, contexto, evento, cola], 2, &mut salida);
+    if r != 0 { Err(r) } else { Ok((salida[0], salida[1])) }
+}
+
+/// Nadie retiene el puerto: el anfitrión suelta el nombre (`kEventUnname`).
+pub(crate) fn soltar_puerto_evento(nombre: u64) {
+    if nombre == 0 {
+        return;
+    }
+    let mut salida = [0u64; 1];
+    let _ = pedir_op(OP_SOLTAR_EVENTO, &[nombre], 0, &mut salida);
 }
 
 /// Una conexión del cliente de este proceso para una llamada (el cliente se abre en la primera). Como en iKernel,
