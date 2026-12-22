@@ -1,0 +1,62 @@
+# metalprobe por rgfx sobre macOS 26.7.4 (25G429) completo con cryptex, máquina Cursor
+# (Ubuntu 24.04 x86_64, 4 núcleos, 16 GB, sin GPU: Vulkan con lavapipe/llvmpipe), 22 dic 2026 00:32 UTC.
+# No es Colab: es una VM Linux de Eduardo vía Desktop Commander. Pipeline sin sudo (apt rootless + dpkg -x).
+# Rama Metal 565ab8d. tahoe-run: cargo test --lib 208/208. gpu-host y metal2vulkan compilados con rgfx/compilar.sh.
+# Líneas rt-diag de reims-vgpu y del arranque de gpu-host abreviadas. Referencia: metal_referencia_mac_real_arm64.out
+=== metalprobe diag
+diag: falta os_log_copy_formatted_message
+diag: gancho de os_log puesto
+diag: servicio IOAccelerator = 0x3403
+diag: dlopen /System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics: bien
+diag:   clases: RgfxMetalDevice > IOGPUMetalDevice > _MTLDevice > NSObject
+diag: [RgfxMetalDevice initWithAcceleratorPort:] = RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCopyAllDevices: 1 dispositivos
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+--- salida=0
+=== metalprobe computo
+función: SetValueFloat
+pipeline: ancho SIMD 32
+command buffer: estado 4; valores[0]=3.5 valores[999]=3.5 valores[1000]=0
+cómputo: CORRECTO; copia (blit): CORRECTA
+--- salida=0
+=== metalprobe render
+pipeline de render: bien
+command buffer: estado 4; abajo a la izquierda BGRA [0, 0, 0, 0]; arriba a la derecha [0, 0, 255, 255]
+render: CORRECTO
+--- salida=0
+=== metalprobe profundidad
+  ok    Less contra la profundidad limpia (izquierda z 0.7 no pasa, derecha z 0.3 pasa)
+  ok    depthWriteEnabled escribe la profundidad (y writeMask 0 no toca el color)
+  ok    sin depthWriteEnabled no se escribe la profundidad
+  ok    la profundidad se guarda y se carga entre pases
+  ok    estarcido: Replace con referencia 1 y después Equal 1
+  ok    estarcido: Equal con otra referencia (2) no pasa
+  ok    setDepthBias: con sesgo negativo pasa
+  ok    cull Back con MTLWindingClockwise: quedan los horarios
+  ok    cull Back con MTLWindingCounterClockwise: quedan los antihorarios
+  ok    sin cull se dibujan los dos sentidos
+profundidad: 0 fallos
+--- salida=0
+=== metalprobe msaa
+  ok    supportsSampleCount:4
+  ok    textura 2DMultisample de 4 muestras
+  resuelto: rojo abajo a la izquierda 0, arriba a la derecha 255, 64 píxeles de borde con valores intermedios
+  ok    MultisampleResolve: dentro negro, fuera rojo
+  ok    MultisampleResolve: el borde en diagonal sale suavizado (valores intermedios)
+  ok    con una muestra no hay valores intermedios (0)
+  ok    StoreAndMultisampleResolve guarda la multimuestra: cargarla y resolver da lo mismo
+-[MTLTextureDescriptorInternal validateWithDevice:]: failed assertion `Texture Descriptor Validation
+MTLTextureDescriptor: Depth, Stencil, DepthStencil textures cannot be allocated with MTLStorageModeShared or MTLStorageModeManaged on this device.
+--- salida=134
+=== metalprobe memoria
+  FALLO heapBufferSizeAndAlign(1000) = MTLSizeAndAlign { size: 1000, align: 256 }
+  FALLO heapTextureSizeAndAlign(64×64 RGBA8) = MTLSizeAndAlign { size: 16384, align: 64 }
+  FALLO minimumLinearTextureAlignmentForPixelFormat(BGRA8) = 64
+  FALLO minimumTextureBufferAlignmentForPixelFormat(BGRA8) = 4
+-[MTLHeapDescriptorInternal validateWithDevice:]: failed assertion `Heap Descriptor Validation
+Shared storage mode disallowed
+--- salida=134
+=== gpu-host (extracto)
+reims-vgpu: newDepthStencilStateWithDescriptor:: precision note metal2vulkan-degrade-depth-denormals
+reims-vgpu: renderCommandEncoderWithDescriptor:: precision note metal2vulkan-degrade-device-rounded-resolve
+gpu-host: client N: op 4 selector 0x107 -> 0xe00002cd  (profundidad, msaa; 0xe00002eb en memoria)
