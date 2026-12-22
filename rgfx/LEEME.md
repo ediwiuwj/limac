@@ -79,8 +79,6 @@ Falta:
   proceso, pero otro proceso que reciba el puerto aún no sabe a qué evento corresponde;
 - soltar ese puerto cuando el bundle solo hace `mach_port_deallocate` (sin `IOServiceClose`): el nombre se queda en
   gpu-host hasta que este termina, y la entrada del puerto hasta que muere el proceso;
-- una caída rara al cargar Metal en tahoe-run (salida 139, sin mensaje, antes de conectarse a gpu-host): cerca de 1 de
-  cada 100 veces en la máquina Cursor, también con el commit 231ffed (3 de 228; 2 de 172 con b039382). Sin causa conocida;
 - mostrar cuadros desde gpu-host en Linux (`display_out.hpp` es un stub; los muestra tahoe-run).
 
 ## Pendientes conocidos del bundle

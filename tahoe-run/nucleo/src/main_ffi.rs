@@ -1948,6 +1948,62 @@ fn map_cache(main_path: *const c_char) {
         }
         map_one(sub_path.as_ptr());
     }
+    reservar_region_compartida(main_path);
+}
+
+/// Reserva sin acceso los huecos de la región compartida (`sharedRegionStart`/`sharedRegionSize` de la cabecera).
+///
+/// macOS no pone nada más en ese rango, y libobjc trata como parte de la caché cualquier imagen que caiga en él: sus
+/// métodos no se encuentran («unrecognized selector»). Sin esto, el `mmap` del anfitrión metía ahí a veces un bundle.
+fn reservar_region_compartida(main_path: *const c_char) {
+    /// La pila del anfitrión crece hasta su límite (8 MiB por omisión).
+    const MARGEN_PILA: u64 = 64 << 20;
+    // SAFETY: lee la cabecera y `/proc/self/maps` en búferes propios; `MAP_FIXED_NOREPLACE` nunca pisa un mapeo.
+    unsafe {
+        let mut rango = [0u64; 2];
+        let fd = open(main_path, O_RDONLY);
+        let leido = fd >= 0 && pread(fd, rango.as_mut_ptr().cast(), 16, 0xe0) == 16;
+        if fd >= 0 {
+            close(fd);
+        }
+        let [ini, tam] = rango;
+        if !leido || ini != CACHE_BASE || tam == 0 || tam > 1 << 40 {
+            logf_(c"tahoe-run: región compartida sin reservar (inicio 0x%lx, tamaño 0x%lx)\n".as_ptr(), ini, tam);
+            return;
+        }
+        let mut maps = [0u8; 65536];
+        let mut n = 0usize;
+        let fd = open(c"/proc/self/maps".as_ptr(), O_RDONLY);
+        while fd >= 0 && n < maps.len() {
+            let r = read(fd, maps.as_mut_ptr().add(n), maps.len() - n);
+            if r <= 0 {
+                break;
+            }
+            n += r as usize;
+        }
+        if fd >= 0 {
+            close(fd);
+        }
+        if n == 0 || n == maps.len() {
+            logf_(c"tahoe-run: región compartida sin reservar (/proc/self/maps ilegible)\n".as_ptr());
+            return;
+        }
+        let mut huecos = [(0u64, 0u64); 256];
+        let k = crate::runtime::huecos_en_maps(&maps[..n], ini, ini + tam, MARGEN_PILA, &mut huecos);
+        for &(a, b) in &huecos[..k] {
+            let p = mmap(
+                a as usize as *mut u8,
+                (b - a) as usize,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            );
+            if p == MAP_FAILED {
+                logf_(c"tahoe-run: no pude reservar 0x%lx-0x%lx: %s\n".as_ptr(), a, b, host_strerror());
+            }
+        }
+    }
 }
 
 // =========================================================================

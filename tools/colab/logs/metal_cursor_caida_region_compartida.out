@@ -1,0 +1,23 @@
+# Caída rara al cargar Metal en tahoe-run, máquina Cursor (Ubuntu 24.04 x86_64, lavapipe, macOS 26.7.4 completo), 22-23 dic 2026 UTC
+# Extracto. Sonda temporal en el manejador de SIGSEGV (no está en la rama).
+=== antes (231ffed y b039382), metalprobe sin modo
+231ffed: 225 salida 0, 3 salida 139
+b039382: 170 salida 0, 2 salida 139
+=== la caída
+SIGSEGV <104774> hilo 104774 dirección=(nil) rip=0x7ff812e6d4b0      (_Unwind_RaiseException+0xf0, al lanzar la excepción)
+-[RgfxMetalDevice featureProfile]: unrecognized selector sent to instance 0x7ff9d9027c00
+marcos: __cxa_throw, objc_exception_throw, CoreFoundation, _CF_forwarding_prep_0, MTLAddDevice, MTLCopyAllDevices
+=== el mapa de memoria de esa caída
+cabecera de la caché: sharedRegionStart 0x7ff800000000, sharedRegionSize 0x700000000 (28 GB, hasta 0x7fff00000000)
+7ff980000000-7ff98b078000 r--p dyld_shared_cache_x86_64h.01
+7ff9d85af000-7ff9d86fa000 r-xp reims-graphics.bundle/Contents/MacOS/reims-graphics      <- dentro de la región
+=== con el arreglo (huecos de la región reservados sin acceso)
+tahoe-run/build.sh rc=0; cargo test --lib: 209 passed, 0 failed, 17 avisos
+diag, computo, render, profundidad, msaa: salida 0, 0 FALLO; memoria: CORRECTO, 3 pendientes conocidos
+carga de Metal: 266 de 266 y 277 de 277 con salida 0
+carga de Metal con la batería a la vez: 426 salida 0, 11 salida 137 (las mató tools/diag/clean.sh), 0 salida 139
+237 mapas de procesos vivos: 0 con el bundle dentro de la región
+bateria.sh (cortada a los 170 s): discos fallos=0, IOKit fallos=0, llaveros sin fallos; el inventario con launchd no terminó
+probar-shell-pty.py y probar-senales-externas.py: aprobadas
+=== suite de shell (probar-shell.py)
+25 casos bien y trap_cruzado con salida 139, igual con el tahoe-run anterior: es otro fallo, sin investigar

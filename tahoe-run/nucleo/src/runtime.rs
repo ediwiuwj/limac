@@ -695,9 +695,59 @@ pub fn buscar_seccion_all_image_info(cmds: &[u8], ncmds: u32, slide: u64) -> Opt
     None
 }
 
+/// Huecos libres de `[ini, fin)` según el texto de `/proc/self/maps` (ordenado por dirección); devuelve cuántos anotó.
+///
+/// Bajo la línea `[stack]` se dejan `margen_pila` bytes: la pila del anfitrión crece hacia ahí.
+pub fn huecos_en_maps(maps: &[u8], ini: u64, fin: u64, margen_pila: u64, out: &mut [(u64, u64)]) -> usize {
+    let hex = |b: &[u8]| core::str::from_utf8(b).ok().and_then(|t| u64::from_str_radix(t, 16).ok());
+    let mut n = 0;
+    let mut anotar = |a: u64, b: u64| {
+        if a < b && n < out.len() {
+            out[n] = (a, b);
+            n += 1;
+        }
+    };
+    let mut cursor = ini;
+    for linea in maps.split(|&b| b == b'\n') {
+        let rango = linea.split(|&b| b == b' ').next().unwrap_or(&[]);
+        let mut partes = rango.split(|&b| b == b'-');
+        let (Some(a), Some(b)) = (partes.next().and_then(hex), partes.next().and_then(hex)) else { continue };
+        if b <= cursor {
+            continue;
+        }
+        let tope = if linea.ends_with(b"[stack]") { a.saturating_sub(margen_pila) } else { a };
+        anotar(cursor, tope.min(fin));
+        cursor = b;
+        if cursor >= fin {
+            break;
+        }
+    }
+    anotar(cursor, fin);
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huecos_en_maps_deja_libre_solo_lo_ocupado_y_la_pila() {
+        let maps = b"00400000-00500000 r-xp 0 00:00 0 /x\n1000-2000 r--p 0 00:00 0\n";
+        let mut h = [(0u64, 0u64); 8];
+        // Todo queda antes del rango: un solo hueco.
+        assert_eq!(huecos_en_maps(maps, 0x7ff8_0000_0000, 0x7fff_0000_0000, 0, &mut h), 1);
+        assert_eq!(h[0], (0x7ff8_0000_0000, 0x7fff_0000_0000));
+
+        let maps = b"0f00-1100 r-xp 0 00:00 0 /a\n1400-1500 rw-p 0 00:00 0\n1500-1600 rw-p 0 00:00 0 /b c\n1a00-1b00 rw-p 0 00:00 0          [stack]\n";
+        assert_eq!(huecos_en_maps(maps, 0x1000, 0x2000, 0x200, &mut h), 3);
+        assert_eq!(&h[..3], &[(0x1100, 0x1400), (0x1600, 0x1800), (0x1b00, 0x2000)]);
+        // La pila está más allá del rango, pero su margen entra en él.
+        assert_eq!(huecos_en_maps(b"2100-2200 rw-p 0 00:00 0 [stack]", 0x1000, 0x2000, 0x200, &mut h), 1);
+        assert_eq!(h[0], (0x1000, 0x1f00));
+        // Un rango ya cubierto no tiene huecos, y nunca se escribe de más.
+        assert_eq!(huecos_en_maps(b"0-3000 rw-p 0 00:00 0", 0x1000, 0x2000, 0, &mut h), 0);
+        assert_eq!(huecos_en_maps(b"1400-1500 r 0", 0x1000, 0x2000, 0, &mut h[..1]), 1);
+    }
 
     #[test]
     fn rebase_chain_v2_reubica_cadena_y_respeta_cero() {
