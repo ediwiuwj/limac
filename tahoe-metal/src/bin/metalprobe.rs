@@ -315,7 +315,7 @@ fn memoria(d: Id) -> i32 {
         let clase_d = describir(d);
         let rgfx = clase_d.starts_with("Rgfx");
         let tahoe = clase_d.starts_with("Tahoe");
-        let apple = objc::m1::<i64, i8>(d, "supportsFamily:", 1001) != 0; // MTLGPUFamilyApple1
+        let apple6 = objc::m1::<i64, i8>(d, "supportsFamily:", 1006) != 0; // MTLGPUFamilyApple6
         let pot2 = |a: u64| a != 0 && a & (a - 1) == 0;
         let subir = |x: u64, a: u64| x.div_ceil(a.max(1)) * a.max(1);
 
@@ -531,8 +531,8 @@ fn memoria(d: Id) -> i32 {
         let rd: Id = nuevo("MTLResidencySetDescriptor");
         let mut err: Id = std::ptr::null_mut();
         let rs: Id = objc::m2(d, "newResidencySetWithDescriptor:error:", rd, &mut err as *mut Id);
-        // Las Mac con GPU AMD o Intel también contestan nil.
-        ver_o_pend(!rs.is_null(), !apple && !tahoe, "newResidencySetWithDescriptor:error:");
+        // También contestan nil las Mac con GPU AMD o Intel y la GPU de una Mac virtual (familia Apple5).
+        ver_o_pend(!rs.is_null(), !apple6 && !tahoe, "newResidencySetWithDescriptor:error:");
         if !rs.is_null() {
             objc::m1::<Id, ()>(rs, "addAllocation:", libre);
             objc::m1::<Id, ()>(rs, "addAllocation:", heap);
