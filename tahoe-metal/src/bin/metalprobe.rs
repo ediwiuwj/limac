@@ -82,6 +82,14 @@ struct MTLSize {
     d: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MTLOrigin {
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
 /// Prueba de cómputo de punta a punta: SetValueFloat (de un metallib de macOS) llena un buffer, y una copia (blit) lo
 /// pasa a otro.
 fn computo(d: Id) -> i32 {
@@ -828,9 +836,16 @@ fn msaa(d: Id) -> i32 {
         pase(p4, ms, true, 2, res2, false);
         let b = leer(res2);
         ver(a == b && intermedios(&b) >= 16, "StoreAndMultisampleResolve guarda la multimuestra: cargarla y resolver da lo mismo");
-        // 4. resolve de profundidad MSAA (Depth32Float 4x -> 1x con Sample0)
+        // 4. resolve de profundidad MSAA (Depth32Float 4x -> 1x con Sample0).
+        // Familia Apple (MTLGPUFamilyApple1 = 1001): la profundidad puede ir en Shared y getBytes la lee.
+        // Si no, Shared y Managed están prohibidos: Private, y el resultado se lee con un blit a un buffer Shared.
+        let apple = objc::m1::<i64, i8>(d, "supportsFamily:", 1001) != 0;
         let dms = td_fmt(252, 4, 4, 4, true);
-        let dres = td_fmt(252, 2, 1, 5, false);
+        let dres = td_fmt(252, 2, 1, 5, !apple);
+        if dms.is_null() || dres.is_null() {
+            println!("texturas de profundidad: nil");
+            return 5;
+        }
         let dsd: Id = nuevo("MTLDepthStencilDescriptor");
         objc::m1::<u64, ()>(dsd, "setDepthCompareFunction:", 1); // Less
         objc::m1::<i8, ()>(dsd, "setDepthWriteEnabled:", 1);
@@ -859,7 +874,42 @@ fn msaa(d: Id) -> i32 {
         objc::m0::<()>(enc, "endEncoding");
         objc::m0::<()>(cb, "commit");
         objc::m0::<()>(cb, "waitUntilCompleted");
-        let dbytes = leer(dres);
+        let dbytes = if apple {
+            leer(dres)
+        } else {
+            let nbytes = (N * N * 4) as u64;
+            let buf: Id = objc::m2(d, "newBufferWithLength:options:", nbytes, 0u64);
+            let cb2: Id = objc::m0(q, "commandBuffer");
+            let bl: Id = objc::m0(cb2, "blitCommandEncoder");
+            let copiar: unsafe extern "C" fn(Id, objc::Sel, Id, u64, u64, MTLOrigin, MTLSize, Id, u64, u64, u64) =
+                std::mem::transmute(objc::objc_msgSend as *const ());
+            copiar(
+                bl,
+                objc::sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+                dres,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize { w: N, h: N, d: 1 },
+                buf,
+                0,
+                N * 4,
+                nbytes,
+            );
+            objc::m0::<()>(bl, "endEncoding");
+            objc::m0::<()>(cb2, "commit");
+            objc::m0::<()>(cb2, "waitUntilCompleted");
+            let st: u64 = objc::m0(cb2, "status");
+            if st != 4 {
+                println!("  blit de profundidad: estado {st}");
+            }
+            let p = objc::m0::<*const u8>(buf, "contents");
+            let mut px = vec![0u8; nbytes as usize];
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(p, px.as_mut_ptr(), nbytes as usize);
+            }
+            px
+        };
         let z_en = |x: u64, y: u64| -> f32 {
             let o = ((y * N + x) * 4) as usize;
             f32::from_le_bytes([dbytes[o], dbytes[o + 1], dbytes[o + 2], dbytes[o + 3]])

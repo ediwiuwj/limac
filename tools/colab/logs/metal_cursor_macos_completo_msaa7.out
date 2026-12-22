@@ -1,0 +1,126 @@
+/home/ubuntu/.cache/tahoe-syms/dyld_shared_cache_x86_64h-34fc8000: 3625 imágenes
+símbolos: /home/ubuntu/.cache/tahoe-syms/dyld_shared_cache_x86_64h-34fc8000/
+/home/ubuntu/.cache/tahoe-tbd: libSystem (9550 símbolos), libobjc (407)
+warning: `tahoe-metal` (bin "metalprobe") generated 1 warning (1 duplicate)
+    Finished `release` profile [optimized] target(s) in 0.65s
+listo: /home/ubuntu/lm/metal
+metalprobe
+reims-graphics.bundle
+TahoeMetal.bundle
+gpu-host: the CPU placement: none (no cpufreq policy to read: a virtual CPU, or a kernel without cpufreq)
+gpu-host: wire 3, region 1024 MiB, features 0x35a0b7bb9fffba87 ext 0x2d, taken 0x4040800, device info version 3
+gpu-host: surfaces: in place, cached (surface RAM 1024 MiB, linear textures' rows aligned to 64 bytes)
+reims-vgpu: rt-diag allocation sites, longest call first: texture 0 calls 0 bytes longest 0.000 ms of 0 bytes, takes ahead 0 of 0 bytes, texture-block 0 calls 0 bytes longest 0.000 ms of 0 bytes, takes ahead 0 of 0 bytes, ring-block 0 calls 0 bytes longest 0.000 ms of 0 bytes, takes ahead 0 of 0 bytes, staging-region 0 calls 0 bytes longest 0.000 ms of 0 bytes, takes ahead 0 of 0 bytes, zero-source 0 calls 0 bytes longest 0.000 ms of 0 bytes, takes ahead 0 of 0 bytes, shared-take 0 calls 0 bytes longest 0.000 ms of 0 bytes, takes ahead 0 of 0 bytes, private-take 0 calls 0 bytes longest 0.000 ms of 0 bytes, takes ahead 0 of 0 bytes
+reims-vgpu: rt-diag consumer allocations: 0 calls, 0.000 ms in all, longest 0.000 ms; block-maker waits 0, longest 0.000 ms
+# metalprobe por rgfx sobre macOS completo, máquina Cursor (Ubuntu 24.04 x86_64, lavapipe), Tue Dec 22 12:41:20 AM UTC 2026
+# rama Metal 565ab8d + parche de msaa (profundidad Private y blit en GPUs que no son de Apple); VK_ICD_FILENAMES=/home/ubuntu/lm/pfx/usr/share/vulkan/icd.d/lvp_icd.json
+=== metalprobe diag
+diag: falta os_log_copy_formatted_message
+diag: gancho de os_log puesto
+diag: servicio IOAccelerator = 0x3403
+diag: dlopen /System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics: bien
+diag: IOGPUMetalDevice=0x7ff943389178 RgfxMetalDevice=0x7fb1b43184b0
+diag:   clase RgfxMetalDevice
+diag:   clase IOGPUMetalDevice
+diag:   clase _MTLDevice
+diag:   clase NSObject
+diag: [RgfxMetalDevice initWithAcceleratorPort:] = RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+--- salida=0
+=== metalprobe
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+--- salida=0
+=== metalprobe computo
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+función: SetValueFloat
+pipeline: ancho SIMD 32
+command buffer: estado 4; valores[0]=3.5 valores[999]=3.5 valores[1000]=0
+cómputo: CORRECTO; copia (blit): CORRECTA
+--- salida=0
+=== metalprobe render
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+render: biblioteca...
+render: funciones...
+render: pipeline...
+pipeline de render: bien
+render: textura...
+render: cola...
+render: encoder...
+render: commit...
+render: leer...
+command buffer: estado 4; abajo a la izquierda BGRA [0, 0, 0, 0]; arriba a la derecha [0, 0, 255, 255]
+render: CORRECTO
+--- salida=0
+=== metalprobe profundidad
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+  ok    Less contra la profundidad limpia (izquierda z 0.7 no pasa, derecha z 0.3 pasa)
+  ok    depthWriteEnabled escribe la profundidad (y writeMask 0 no toca el color)
+  ok    sin depthWriteEnabled no se escribe la profundidad
+  ok    la profundidad se guarda y se carga entre pases
+  ok    estarcido: Replace con referencia 1 y después Equal 1
+  ok    estarcido: Equal con otra referencia (2) no pasa
+  ok    setDepthBias: con sesgo negativo pasa
+  cull Back, sentido horario: izquierda (horarios) dibujada, derecha (antihorarios) descartada
+  ok    cull Back con MTLWindingClockwise: quedan los horarios
+  ok    cull Back con MTLWindingCounterClockwise: quedan los antihorarios
+  ok    sin cull se dibujan los dos sentidos
+profundidad: 0 fallos
+--- salida=0
+=== metalprobe msaa
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+  ok    supportsSampleCount:4
+  ok    textura 2DMultisample de 4 muestras
+  resuelto: rojo abajo a la izquierda 0, arriba a la derecha 255, 64 píxeles de borde con valores intermedios
+  ok    MultisampleResolve: dentro negro, fuera rojo
+  ok    MultisampleResolve: el borde en diagonal sale suavizado (valores intermedios)
+  ok    con una muestra no hay valores intermedios (0)
+  ok    StoreAndMultisampleResolve guarda la multimuestra: cargarla y resolver da lo mismo
+  ok    resolve de profundidad MSAA: dentro 0.50 (~0.5), fuera 1.00 (~1.0)
+msaa: 0 fallos
+--- salida=0
+=== metalprobe memoria
+MTLCopyAllDevices: 1 dispositivos
+  0: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+MTLCreateSystemDefaultDevice: RgfxMetalDevice «AMD - llvmpipe (LLVM 20.1.2, 256 bits)»
+  FALLO heapBufferSizeAndAlign(1000) = MTLSizeAndAlign { size: 1000, align: 256 }
+  FALLO heapTextureSizeAndAlign(64×64 RGBA8) = MTLSizeAndAlign { size: 16384, align: 64 }
+  FALLO minimumLinearTextureAlignmentForPixelFormat(BGRA8) = 64
+  FALLO minimumTextureBufferAlignmentForPixelFormat(BGRA8) = 4
+-[MTLHeapDescriptorInternal validateWithDevice:]: failed assertion `Heap Descriptor Validation
+Shared storage mode disallowed
+'
+tools/macos-shell.sh: line 176: 26008 Aborted                 env -i "${MACOS_ENV[@]}" "$RUN" "${SHELL_ARGS[@]}"
+--- salida=134
+gpu-host: context 4 closed (1 queues, 4 blocks)
+gpu-host: client 4 gone (25891 tahoe-run)
+gpu-host: client 5 opened (25932 tahoe-run)
+gpu-host: client 5: context 5 at unit 4 (1 units)
+reims-vgpu: newDepthStencilStateWithDescriptor:: metal2vulkan-runtime made it with a precision note (metal2vulkan-degrade-depth-denormals): its answers there can differ from Metal's on this device; the first of its kind, each make that carries it counted
+gpu-host: client 5: op 4 selector 0x107 -> 0xe00002cd
+gpu-host: context 5 closed (1 queues, 4 blocks)
+gpu-host: client 5 gone (25932 tahoe-run)
+gpu-host: client 6 opened (25970 tahoe-run)
+gpu-host: client 6: context 6 at unit 5 (1 units)
+reims-vgpu: rt-diag imageblock first: formats [80, 0, 0, 0, 0, 0, 0, 0] samples 4: 4 bytes
+reims-vgpu: renderCommandEncoderWithDescriptor:: metal2vulkan-runtime made it with a precision note (metal2vulkan-degrade-device-rounded-resolve): its answers there can differ from Metal's on this device; the first of its kind, each make that carries it counted
+gpu-host: client 6: op 4 selector 0x107 -> 0xe00002cd
+gpu-host: context 6 closed (1 queues, 6 blocks)
+gpu-host: client 6 gone (25970 tahoe-run)
+gpu-host: client 7 opened (26008 tahoe-run)
+gpu-host: client 7: context 7 at unit 6 (1 units)
+gpu-host: client 7: op 4 selector 0x107 -> 0xe00002eb
+gpu-host: context 7 closed (0 queues, 0 blocks)
+gpu-host: client 7 gone (26008 tahoe-run)
+=== FIN PRUEBAS
