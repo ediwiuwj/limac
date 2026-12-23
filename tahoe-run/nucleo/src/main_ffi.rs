@@ -4639,6 +4639,53 @@ fn enter(rip: u64, rsp: u64) -> ! {
     }
 }
 
+/// Variables con rutas del anfitrión que hay que fijar como absolutas antes de entrar en `TAHOE_ROOT`.
+///
+/// `main` hace `chdir(TAHOE_ROOT)` y cada hijo arranca en la carpeta actual del invitado, así que una ruta
+/// relativa (p. ej. `TAHOE_METAL=../metal`) apuntaría a otro sitio según el proceso y el momento.
+const RUTAS_ANFITRION: [&CStr; 7] = [
+    c"TAHOE_METAL",
+    c"TAHOE_AUDIO",
+    c"TAHOE_VOLFILE",
+    c"TAHOE_OSK_FILE",
+    c"TAHOE_SMBIOS_FILE",
+    c"TAHOE_LOGFILE",
+    c"TAHOE_CACHE_DIR",
+];
+
+/// Una ruta necesita fijarse si no está vacía y no empieza en `/`.
+fn ruta_es_relativa(v: &[u8]) -> bool {
+    !v.is_empty() && v[0] != b'/'
+}
+
+/// Cambia la variable `nombre` por su ruta absoluta si era relativa (con la carpeta actual del arranque).
+/// Si la ruta no existe la deja como está y avisa en el log.
+///
+/// # Safety
+/// Modifica el entorno del proceso: llamar antes de crear hilos.
+unsafe fn fijar_ruta_absoluta(nombre: &CStr) {
+    // SAFETY: `nombre` es una cadena C válida; el resultado, si no es nulo, también.
+    let v = unsafe { getenv(nombre.as_ptr()) };
+    if v.is_null() || !ruta_es_relativa(unsafe { CStr::from_ptr(v) }.to_bytes()) {
+        return;
+    }
+    let mut real = [0 as c_char; 4096];
+    // SAFETY: `real` tiene PATH_MAX bytes; `v` es una cadena C válida.
+    if unsafe { realpath(v, real.as_mut_ptr()) }.is_null() {
+        // SAFETY: cadenas C válidas para el formato.
+        unsafe {
+            logf_(
+                c"tahoe-run: aviso: %s=%s no existe; queda relativa\n".as_ptr(),
+                nombre.as_ptr(),
+                v,
+            );
+        }
+        return;
+    }
+    // SAFETY: `nombre` y `real` son cadenas C válidas; `setenv` copia el valor.
+    unsafe { setenv(nombre.as_ptr(), real.as_ptr(), 1) };
+}
+
 #[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn main(
@@ -4682,6 +4729,9 @@ pub unsafe extern "C" fn main(
                     LOGFD.store(g, Ordering::Relaxed);
                 }
             }
+        }
+        for nombre in RUTAS_ANFITRION {
+            fijar_ruta_absoluta(nombre);
         }
         tahoe_root = getenv(c"TAHOE_ROOT".as_ptr());
         trace_all = c_int::from(!getenv(c"TAHOE_TRACE".as_ptr()).is_null());
@@ -4888,6 +4938,25 @@ mod tests {
                 core::str::from_utf8(&out[..n as usize]).unwrap(),
                 "v:1,2,3,4,5,6,7,ok,3.25,9.5"
             );
+        }
+    }
+
+    #[test]
+    fn rutas_relativas_del_anfitrion_quedan_absolutas() {
+        assert!(ruta_es_relativa(b"../metal"));
+        assert!(ruta_es_relativa(b"metal"));
+        assert!(!ruta_es_relativa(b"/home/x/metal"));
+        assert!(!ruta_es_relativa(b""));
+        let cwd = std::env::current_dir().unwrap();
+        // SAFETY: variables propias de esta prueba; nadie más las lee.
+        unsafe {
+            std::env::set_var("TAHOE_PRUEBA_RUTA", ".");
+            fijar_ruta_absoluta(c"TAHOE_PRUEBA_RUTA");
+            let esperada = cwd.canonicalize().unwrap();
+            assert_eq!(std::env::var("TAHOE_PRUEBA_RUTA").unwrap(), esperada.to_str().unwrap());
+            std::env::set_var("TAHOE_PRUEBA_RUTA2", "no/existe/de/verdad");
+            fijar_ruta_absoluta(c"TAHOE_PRUEBA_RUTA2");
+            assert_eq!(std::env::var("TAHOE_PRUEBA_RUTA2").unwrap(), "no/existe/de/verdad");
         }
     }
 }

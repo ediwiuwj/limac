@@ -1,0 +1,31 @@
+# Rama Metal: TAHOE_METAL con ruta relativa (Cursor, Linux x86_64, Vulkan lavapipe, 2026-12-23)
+# Prueba: metalprobe nsxpc por la ruta propia de LiMac (TahoeMetal.bundle + tahoe-gpu servir), sin launchd.
+# macos-shell.sh ya resuelve TAHOE_METAL con readlink -f; para probar el núcleo se usó una copia que la pasa tal cual.
+
+## Causa
+# tahoe-run hace chdir(TAHOE_ROOT) al arrancar y cada hijo empieza en la carpeta actual del invitado.
+# Una ruta relativa en TAHOE_METAL se lee después, así que apunta a otra carpeta.
+# Con TAHOE_METAL=../metal-eventos lanzado desde ~/lm/eventos funcionaba por casualidad:
+# TAHOE_ROOT=~/lm/macos y eventos son hermanas, y ../metal-eventos cae en la misma carpeta.
+
+## Antes del arreglo (desde $HOME, TAHOE_METAL=lm/metal-eventos)
+== antes salida=2
+MTLCopyAllDevices: 0 dispositivos
+MTLCreateSystemDefaultDevice: (nil)
+
+## Arreglo
+# main_ffi.rs: antes de leer TAHOE_ROOT, TAHOE_METAL, TAHOE_AUDIO, TAHOE_VOLFILE, TAHOE_OSK_FILE,
+# TAHOE_SMBIOS_FILE, TAHOE_LOGFILE y TAHOE_CACHE_DIR pasan a ruta absoluta (realpath + setenv).
+# Si la ruta no existe se deja igual y se avisa en el log.
+
+## Después del arreglo
+build rc=0
+test main_ffi::tests::rutas_relativas_del_anfitrion_quedan_absolutas ... ok
+test result: ok. 214 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+== despues salida=0
+nsxpc: CORRECTO (el handle viajó por NSXPC y el otro proceso señaló 42)
+# Con ../metal-eventos desde ~/lm/eventos: CORRECTO antes y después (2 veces después).
+# Ruta completa: CORRECTO. Carpeta que no existe: MTLCreateSystemDefaultDevice (nil), sin caída.
+
+## Pendiente
+# La caída con SIGSEGV en MTLCopyAllDevices vista una vez antes no se volvió a ver; hoy el síntoma fue "0 dispositivos".
