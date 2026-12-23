@@ -1,0 +1,29 @@
+# Escritorio en CPU en Cursor (Ubuntu 24.04, x86_64, 15 GB), macOS 26.7.4 (25G429), 23 dic 2026
+# Rama Metal en b7d2344. Resumen a mano de los logs (sin binarios de Apple).
+
+1) Primer arranque (e2ef54d, caché dyld tallada del parche RIDIFF): pantalla negra con puntero.
+   loginwindow relanzado ~45 veces: dyld "Library not loaded: /usr/lib/libLaunchServicesSupport.dylib".
+   Causa: esa biblioteca NO está en la caché dyld; es un archivo suelto del cryptex OS
+   (/System/Volumes/Preboot/Cryptexes/OS/usr/lib/, confirmado en una Mac real con macOS 26.6.2).
+   En Cursor el cryptex solo tenía la caché.
+
+2) ipsw de macOS (3.1.763) dentro de tahoe-run para extraer el cryptex:
+   antes:  tahoe-run: SIGSYS inesperado (si_code=-6 emisor=<pid> yo=<pid> hilo=<pid>) en rip=0x40ac40 (on_sigsys)
+           DIAG previo: pthread_kill puerto=0x203 senal=16 (SIGURG de Go al hilo principal) x7
+   causa:  SIGURG llegaba en la 1.ª instrucción de on_sigsys con el selector SUD aún en BLOCK;
+           signal_collect_guest reescribía ese marco y on_sigsys leía el siginfo de SIGURG.
+   arreglo (b7d2344): si el rip interrumpido está en el texto de tahoe-run, la señal queda pendiente.
+   después: ipsw version rc=0; ota extract --cryptex system rc=0 (cryptex-system-arm64e.dmg, 7115636736 bytes)
+   cargo test --lib: 214 passed. ipsw para Linux no sirve: "RawImagePatch: only supported on darwin".
+
+3) Cryptex OS completo en su lugar (7zz -snl -sns + decmpfs LZBITMAP: 3260 de 3260, 0 sidecars).
+   El dmg no trae dyld_shared_cache_x86_64h: se conserva la tallada (3625 imágenes).
+
+4) Segundo arranque (pantalla.sh 3000 30): libLaunchServicesSupport ya carga.
+   t=30..240: 1280x800, pantalla negra con puntero; vivos: WindowServer y loginwindow relanzándose.
+   loginwindow: SIGILL en su entrada (rip=0x1000060eb, bytes d6 c0 90 a5), 28 veces en 240 s.
+   Causa: loginwindow es un programa protegido (DSMOS); en Cursor no hay clave OSK
+   (~/.config/tahoe-run/osk). Sin ella no arrancan loginwindow, Finder ni Dock.
+
+Pendiente: que Eduardo ponga la clave OSK en Cursor; luego iniciar sesión, abrir el Finder,
+modo oscuro con íconos oscuros y cambiar el fondo, con capturas.
