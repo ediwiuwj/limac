@@ -1,0 +1,152 @@
+### eventos.log (metalprobe y cargo test, rama Metal sobre 3594d51 + eventos entre procesos)
+8c3aadac3a9a42649627a826994d07b93f12644964ce59b0f15bfa9c2f755073  -
+rc_build=0 rc_metal=0 rc_test=0
+warning: `nucleo` (lib test) generated 17 warnings
+test result: ok. 209 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+computo salida=0 cómputo: CORRECTO; copia (blit): CORRECTA 
+profundidad salida=0 profundidad: 0 fallos 
+diag salida=0 
+render salida=0 render: CORRECTO 
+msaa salida=0 msaa: 0 fallos 
+memoria2 salida=0 memoria: CORRECTO, 3 pendientes conocidos 
+memoria3 salida=0 memoria: CORRECTO, 3 pendientes conocidos 
+memoria4 salida=0 memoria: CORRECTO, 3 pendientes conocidos 
+memoria1 salida=0 memoria: CORRECTO, 3 pendientes conocidos 
+memoria5 salida=0 memoria: CORRECTO, 3 pendientes conocidos 
+memoria7 salida=0 memoria: CORRECTO, 3 pendientes conocidos 
+memoria6 salida=0 memoria: CORRECTO, 3 pendientes conocidos 
+memoria8 salida=0 memoria: CORRECTO, 3 pendientes conocidos 
+  PEND  heapBufferSizeAndAlign: tamaño múltiplo de la alineación (MTLSizeAndAlign { size: 1000, align: 256 })
+  PEND  NSKeyedArchiver de MTLSharedEventHandle (sin él no se prueba entre procesos)
+  ok    otro proceso recibe el puerto del evento
+  ok    evento entre procesos: el otro proceso señala 142 (142)
+  ok    evento entre procesos: el oyente oye 142
+  ok    evento entre procesos: el otro proceso hereda 100 y ve 143 (salida Some(0))
+  ok    soltar un evento suelta su puerto
+  PEND  newResidencySetWithDescriptor:error:
+16
+FIN
+
+### bateria-ev.txt (tools/diag/bateria.sh completo)
+23:41:31
+=== BATERÍA TAHOE (modo=completo, objetivo=/home/ubuntu/lm/macos, reps=2) ===
+--- 1. Discos (discos.sh + diskutil_completo.sh) ---
+== diskutil list: salida 0
+VEREDICTO: correcto (discos anunciados y avisos idle enviados)
+=== DISKUTIL COMPLETO (completo=1, root=/home/ubuntu/lm/macos) ===
+  [OK] diskutil list -> rc=0
+  [OK] diskutil list muestra disk0, disk1, disk1s1, disk2, disk2s1, disk1s2, disk1s3
+  [OK] diskutil apfs list -> rc=0
+  [OK] APFS Capacity Consumed sin ceros (3 volúmenes: 75012055040, 16543199232, 5902581760 B)
+  [OK] diskutil info / -> rc=0 (contiene disk1s1)
+  [OK] diskutil info /Volumes/Linux -> rc=0 (contiene /Volumes/Linux)
+  [OK] diskutil info /System/Volumes/Data -> rc=0 (contiene disk1s2)
+  [OK] diskutil info /System/Volumes/Preboot -> rc=0 (contiene disk1s3)
+  [OK] diskutil listFilesystems -> rc=0 (incluye APFS)
+  [OK] mount muestra /dev/disk2s1 en /Volumes/Linux (virtiofs)
+  [OK] df -h muestra /Volumes/Linux
+=== RESUMEN DISKUTIL COMPLETO: fallos=0 (salida: /home/ubuntu/lm/diag-ev/diskutil_completo.out) ===
+--- 2. Puente IOKit Linux y /Volumes/Linux (iokit_linux.sh) ---
+=== IOKIT LINUX + RAÍZ UNIFICADA (/Volumes/Linux) ===
+  [OK] ioreg TahoeLinuxHostBridge activo con datos en vivo de Linux (modo ro)
+  [OK] ioreg AppleSmartBattery expone fuente de energía Linux
+  [OK] IOKit expone disco puente disk2 / disk2s1
+  [OK] ls /Volumes muestra Linux
+  [OK] lectura de /Volumes/Linux/etc/os-release funciona
+  [OK] cd /Volumes/Linux/etc && pwd -> /Volumes/Linux/etc (F_GETPATH)
+  [OK] protección ro devuelve EROFS tanto en rutas absolutas como relativas
+  [OK] modo --linux-rw escribe y lee archivos reales del anfitrión Linux
+  [OK] modo --sin-linux desactiva /Volumes/Linux y disk2 limpiamente
+=== RESUMEN IOKIT LINUX: fallos=0 (salidas en /home/ubuntu/lm/diag-ev/iokit_linux_*.out) ===
+--- 3. Llaveros (llaveros.sh) ---
+create rc=0
+unlock_user rc=0
+add rc=0
+find rc=0 val=w
+Testing system unlock of /Library/Keychains/System.keychain
+(If you are prompted for a passphrase, cancel)
+System unlock is working
+systemkeychain rc=0
+unlock_sys rc=0
+add_sys rc=0
+find_sys rc=0 val=sysw
+Keychain "/Library/Keychains/System.keychain" lock-on-sleep timeout=300s
+info rc=0
+--- 4. Inventario con launchd (shell_survey.sh x2) ---
+recorrido 1: OK=76 NO_DISP=2 ERR=3 COLGADA=1 SEÑAL=0
+  [FALLO] recorrido 1 fuera de umbral (err_inesperados=1)
+ERR 71    ping -c 1 127.0.0.1                      ping: socket: Permission denied
+ERR 1     python3 -c "print(1)"                    xcode-select: error: No developer tools were found and no install could be requested (poss
+COLGADA   ruby -e "puts 1"                         
+ERR 1     open -h                                  xcode-select: error: Unable to get active developer directory. Use `sudo xcode-select --sw
+recorrido 2: OK=76 NO_DISP=2 ERR=3 COLGADA=1 SEÑAL=0
+  [FALLO] recorrido 2 fuera de umbral (err_inesperados=1)
+ERR 71    ping -c 1 127.0.0.1                      ping: socket: Permission denied
+ERR 1     python3 -c "print(1)"                    xcode-select: error: No developer tools were found and no install could be requested (poss
+COLGADA   ruby -e "puts 1"                         
+ERR 1     open -h                                  xcode-select: error: Unable to get active developer directory. Use `sudo xcode-select --sw
+--- 4b. Command Line Tools / xcode-select (clt.sh) ---
+  [OMITIDO] Command Line Tools no instaladas en /home/ubuntu/lm/macos (instala con tools/instalar-clt.py)
+--- 5. Shell, PTY y señales externas ---
+shell: 25/26 aprobados; fallos: ['trap_cruzado(139)']
+senales_externas: rc=1 (2/3)
+pty: 2/4 modos
+--- 6. Memoria (WindowServer, t=60..120 s) ---
+t=105 pid=299631 (macOS 267) Pss 66 MB  VmSize: 33005 MB  RssAnon: 35 MB  RssShmem: 10 MB  
+t=110 pid=299631 (macOS 267) Pss 66 MB  VmSize: 33005 MB  RssAnon: 35 MB  RssShmem: 10 MB  
+t=115 pid=299631 (macOS 267) Pss 66 MB  VmSize: 33005 MB  RssAnon: 35 MB  RssShmem: 10 MB  
+t=120 pid=299631 (macOS 267) Pss 67 MB  VmSize: 33010 MB  RssAnon: 35 MB  RssShmem: 10 MB  
+== smaps entre t=60 y t=120
+Anonymous: 35.4 MB -> 35.4 MB (0.0 MB más), regiones 548 -> 550
+--- 8. Limpieza y verificación de /dev/shm ---
+Procesos tahoe-run: 0  PSS_total=0.0 MB  VmRSS_suma=0.0 MB  sesiones_activas=0
+/dev/shm activos:      0 archivos | real=    0.0 MB | aparente=     0.0 MB
+/dev/shm huérfanos:    0 archivos | real=    0.0 MB | aparente=     0.0 MB
+=== RESUMEN BATERÍA: fallos=4 (salidas en /home/ubuntu/lm/diag-ev/bateria) ===
+rc=1
+23:48:02
+
+### paso5.log (paso 5 con SIGINT normal; inventario revision vs eventos)
+SigIgn: SigIgn:	0000000001001004
+shell: 25/26 mal: {"caso": "trap_cruzado", "aprobado": false, "retorno": 139, "timeout": false}
+señales rc=0 3/3
+PTY y espera interactiva: APROBADO
+PTY Ctrl-C: APROBADO
+PTY Ctrl-C foreground: APROBADO
+PTY Ctrl-Z/jobs/bg/fg: APROBADO
+inventario revision: OK=76
+ERR 71    ping -c 1 127.0.0.1                      ping: socket: Permission denied
+ERR 1     python3 -c "print(1)"                    xcode-select: error: No developer tools were found and no i
+COLGADA   ruby -e "puts 1"                         
+ERR 1     open -h                                  xcode-select: error: Unable to get active developer directo
+inventario eventos: OK=76
+ERR 71    ping -c 1 127.0.0.1                      ping: socket: Permission denied
+ERR 1     python3 -c "print(1)"                    xcode-select: error: No developer tools were found and no i
+COLGADA   ruby -e "puts 1"                         
+ERR 1     open -h                                  xcode-select: error: Unable to get active developer directo
+FIN
+
+### cmp.log
+ping_group_range: 1	0 uid=1000
+== batería: señales
+{"senal": "INT", "enviado": true, "aprobado": false, "retorno": -9}
+{"senal": "USR1", "enviado": true, "aprobado": true, "retorno": 0}
+{"senal": "USR2", "enviado": true, "aprobado": true, "retorno": 0}
+== batería: pty
+PTY y espera interactiva: APROBADO
+PTY Ctrl-C: APROBADO
+PTY Ctrl-C foreground: FALLO
+PTY Ctrl-Z/jobs/bg/fg: FALLO
+revision señales externas: 0/6       6 {"senal": "INT", "enviado": true, "aprobado": false, "retorno": -9} 
+eventos señales externas: 0/6       6 {"senal": "INT", "enviado": true, "aprobado": false, "retorno": -9} 
+revision pty base: 2/2 
+eventos pty base: 2/2 
+revision pty ctrlc: 2/2 
+eventos pty ctrlc: 2/2 
+eventos pty fg: 2/2 
+revision pty fg: 2/2 
+eventos pty ctrlz: 2/2 
+revision pty ctrlz: 2/2 
+revision ruby rc=0 1 s: 1
+eventos ruby rc=0 1 s: 1
+FIN

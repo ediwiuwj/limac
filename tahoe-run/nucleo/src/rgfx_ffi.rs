@@ -539,13 +539,20 @@ pub(crate) fn importar_evento(nombre: u64, contexto: u64, evento: u64, cola: u64
     if r != 0 { Err(r) } else { Ok((salida[0], salida[1])) }
 }
 
-/// Nadie retiene el puerto: el anfitrión suelta el nombre (`kEventUnname`).
+/// Ningún proceso retiene el puerto: el anfitrión suelta el nombre (`kEventUnname`). Va por una conexión propia, porque
+/// no es de ningún cliente y quien suelta el último derecho puede no tener uno abierto.
 pub(crate) fn soltar_puerto_evento(nombre: u64) {
-    if nombre == 0 {
-        return;
+    let Ok(pet) = Peticion::operacion(OP_SOLTAR_EVENTO, &[nombre], 0) else { return };
+    let fd = marcar();
+    let mut buf = [0u8; TAM_RESPUESTA];
+    if fd < 0 || intercambiar(fd, &pet, &[], &mut buf, None).is_none() {
+        // SAFETY: formato literal.
+        unsafe { logf_(c"    rgfx: <%d> no pude soltar el puerto de evento %lu en gpu-host\n".as_ptr(), getpid(), nombre) };
     }
-    let mut salida = [0u64; 1];
-    let _ = pedir_op(OP_SOLTAR_EVENTO, &[nombre], 0, &mut salida);
+    if fd >= 0 {
+        // SAFETY: descriptor propio.
+        unsafe { close(fd) };
+    }
 }
 
 /// Una conexión del cliente de este proceso para una llamada (el cliente se abre en la primera). Como en iKernel,

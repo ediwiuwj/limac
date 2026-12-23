@@ -2048,7 +2048,8 @@ fn mig_host_get_exception_ports(req: &MachHdr, r: &mut [u8]) -> usize {
 
 fn mig_mach_ports_lookup(req: &MachHdr, r: &mut [u8]) -> usize {
     // SAFETY: lee puerto bootstrap registrado.
-    let ports = [unsafe { special_port_get(4) }, 0u32, 0u32];
+    let reg = crate::port_ffi::puertos_registrados();
+    let ports = [unsafe { special_port_get(4) }, reg[1], reg[2]];
     r[..64].fill(0);
     let h = MachHdr { bits: 0x8000_0000, size: 64, remote: 0, local: 0, voucher: 0, id: req.id.wrapping_add(100) };
     // SAFETY: `MachHdr` 24 bytes POD.

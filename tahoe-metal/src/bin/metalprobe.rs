@@ -65,6 +65,9 @@ fn main() {
         if std::env::args().nth(1).as_deref() == Some("msaa") {
             std::process::exit(msaa(d));
         }
+        if std::env::args().nth(1).as_deref() == Some("evento-hijo") {
+            std::process::exit(evento_hijo(d));
+        }
         if std::env::args().nth(1).as_deref() == Some("senalar-handle") {
             let ruta = std::env::args().nth(2).unwrap_or_default();
             let val: u64 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -519,6 +522,36 @@ fn memoria(d: Id) -> i32 {
             }
         }
 
+        // El puerto del evento (SPI eventPort) mandado a otro proceso en un mensaje Mach, como lo hace NSXPC con el handle.
+        let responde = |o: Id, s: &str| objc::m1::<objc::Sel, i8>(o, "respondsToSelector:", objc::sel(s)) != 0;
+        if responde(ev, "eventPort") && responde(d, "newSharedEventWithMachPort:") {
+            objc::m1::<u64, ()>(ev, "setSignaledValue:", 100);
+            OIDO.store(0, std::sync::atomic::Ordering::SeqCst);
+            objc::m3::<Id, u64, *const Bloque, ()>(ev, "notifyListener:atValue:block:", oyente, 142, &bloque);
+            let (hijo, mandado) = lanzar_con_puerto(objc::m0(ev, "eventPort"));
+            ver(mandado, "otro proceso recibe el puerto del evento");
+            let visto = objc::m2::<u64, u64, i8>(ev, "waitUntilSignaledValue:timeoutMS:", 142, 10000) != 0;
+            ver(visto, &format!("evento entre procesos: el otro proceso señala 142 ({})", objc::m0::<u64>(ev, "signaledValue")));
+            let t2 = std::time::Instant::now();
+            while OIDO.load(std::sync::atomic::Ordering::SeqCst) == 0 && t2.elapsed().as_millis() < 2000 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            ver(OIDO.load(std::sync::atomic::Ordering::SeqCst) == 142, "evento entre procesos: el oyente oye 142");
+            objc::m1::<u64, ()>(ev, "setSignaledValue:", 143);
+            let salida = hijo.and_then(|mut h| h.wait().ok()).and_then(|s| s.code());
+            ver(salida == Some(0), &format!("evento entre procesos: el otro proceso hereda 100 y ve 143 (salida {salida:?})"));
+
+            // Al soltar el evento, su puerto muere con él.
+            let suelto: Id = objc::m0(d, "newSharedEvent");
+            let p: u32 = objc::m0(suelto, "eventPort");
+            let mut tipo = 0u32;
+            let vivo = mach_port_type(mach_task_self_, p, &mut tipo) == 0;
+            objc::m0::<()>(suelto, "release");
+            ver_o_pend(vivo && mach_port_type(mach_task_self_, p, &mut tipo) != 0, !rgfx, "soltar un evento suelta su puerto");
+        } else {
+            ver_o_pend(false, !rgfx, "eventPort y newSharedEventWithMachPort: (sin ellos no se prueba entre procesos)");
+        }
+
         // makeAliasable
         let antes = usado(heap);
         objc::m0::<()>(b2, "makeAliasable");
@@ -562,6 +595,83 @@ fn memoria(d: Id) -> i32 {
 }
 
 /// Proceso hijo de prueba: desarchiva un MTLSharedEventHandle y señala el evento compartido.
+extern "C" {
+    static mach_task_self_: u32;
+    fn mach_port_allocate(tarea: u32, derecho: u32, nombre: *mut u32) -> c_int;
+    fn mach_port_insert_right(tarea: u32, nombre: u32, derecho: u32, disposicion: u32) -> c_int;
+    fn mach_port_type(tarea: u32, nombre: u32, tipo: *mut u32) -> c_int;
+    fn mach_ports_register(tarea: u32, puertos: *const u32, n: u32) -> c_int;
+    fn mach_ports_lookup(tarea: u32, puertos: *mut *mut u32, n: *mut u32) -> c_int;
+    fn mach_msg(m: *mut u32, opciones: i32, envia: u32, recibe: u32, puerto: u32, ms: u32, aviso: u32) -> c_int;
+}
+
+/// Identificador de los mensajes entre `lanzar_con_puerto` y `evento_hijo`.
+const MSG_EVENTO: u32 = 0x4c4d_4556;
+
+/// Lanza este mismo programa en modo `evento-hijo` y le manda un derecho de envío de `puerto`. El hijo hereda un puerto
+/// registrado (`mach_ports_register`), pide por él y recibe el derecho en la respuesta. Devuelve si se mandó.
+///
+/// # Safety
+/// `puerto` es un derecho de envío de esta tarea.
+unsafe fn lanzar_con_puerto(puerto: u32) -> (Option<std::process::Child>, bool) {
+    let mut buzon = 0u32;
+    if mach_port_allocate(mach_task_self_, 1, &mut buzon) != 0 || mach_port_insert_right(mach_task_self_, buzon, buzon, 20) != 0 {
+        return (None, false);
+    }
+    if mach_ports_register(mach_task_self_, [0, 0, buzon].as_ptr(), 3) != 0 {
+        return (None, false);
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| "/private/var/tmp/metalprobe".into());
+    let hijo = std::process::Command::new(exe).arg("evento-hijo").spawn().ok();
+    mach_ports_register(mach_task_self_, [0u32; 3].as_ptr(), 3);
+    // Cabecera: bits, tamaño, destino, respuesta, voucher, id. MACH_RCV_MSG | MACH_RCV_TIMEOUT.
+    let mut m = [0u32; 64];
+    if hijo.is_none() || mach_msg(m.as_mut_ptr(), 0x102, 0, 256, buzon, 20000, 0) != 0 || m[5] != MSG_EVENTO {
+        return (hijo, false);
+    }
+    // Respuesta compleja con un descriptor de puerto (MACH_MSG_TYPE_COPY_SEND = 19) a su derecho send-once (18).
+    let destino = m[2];
+    m = [0u32; 64];
+    m[..10].copy_from_slice(&[0x8000_0000 | 18, 40, destino, 0, 0, MSG_EVENTO, 1, puerto, 0, 19 << 16]);
+    let ok = mach_msg(m.as_mut_ptr(), 0x11, 40, 0, 0, 5000, 0) == 0;
+    (hijo, ok)
+}
+
+/// El otro proceso de la prueba de eventos: hace un evento del puerto que recibe, mira su valor, lo señala y espera al padre.
+fn evento_hijo(d: Id) -> i32 {
+    // SAFETY: d es un MTLDevice; mensajes Mach con búfer propio y tamaños dentro de él.
+    unsafe {
+        let (mut puertos, mut n, mut mio) = (std::ptr::null_mut::<u32>(), 0u32, 0u32);
+        if mach_ports_lookup(mach_task_self_, &mut puertos, &mut n) != 0 || n < 3 || *puertos.add(2) == 0 {
+            eprintln!("evento-hijo: sin puerto registrado");
+            return 20;
+        }
+        if mach_port_allocate(mach_task_self_, 1, &mut mio) != 0 {
+            return 21;
+        }
+        // COPY_SEND al padre, MAKE_SEND_ONCE para la respuesta; enviar y recibir con plazo.
+        let mut m = [0u32; 64];
+        m[..6].copy_from_slice(&[19 | 21 << 8, 24, *puertos.add(2), mio, 0, MSG_EVENTO]);
+        let r = mach_msg(m.as_mut_ptr(), 0x113, 24, 256, mio, 10000, 0);
+        if r != 0 || m[5] != MSG_EVENTO || m[6] != 1 || m[7] == 0 {
+            eprintln!("evento-hijo: mach_msg 0x{r:x}, descriptores {}, puerto 0x{:x}", m[6], m[7]);
+            return 22;
+        }
+        let ev: Id = objc::m1(d, "newSharedEventWithMachPort:", m[7]);
+        if ev.is_null() {
+            eprintln!("evento-hijo: newSharedEventWithMachPort: nil");
+            return 23;
+        }
+        let v: u64 = objc::m0(ev, "signaledValue");
+        if v != 100 {
+            eprintln!("evento-hijo: el valor heredado es {v}, no 100");
+            return 24;
+        }
+        objc::m1::<u64, ()>(ev, "setSignaledValue:", 142);
+        if objc::m2::<u64, u64, i8>(ev, "waitUntilSignaledValue:timeoutMS:", 143, 10000) == 0 { 25 } else { 0 }
+    }
+}
+
 fn senalar_handle(d: Id, ruta: &str, val: u64) -> i32 {
     // SAFETY: d es un MTLDevice; NSData/NSKeyedUnarchiver de Foundation.
     unsafe {

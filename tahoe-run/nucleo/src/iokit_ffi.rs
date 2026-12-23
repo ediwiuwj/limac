@@ -1622,10 +1622,6 @@ struct IoObj {
     rref: [u64; 8],
     nref: usize,
     ctype: i32,
-    /// Nombre del puerto `'RGSE'` en el anfitrión; 0 si no es un evento compartido.
-    evento: u64,
-    /// Proceso que abrió el puerto `'RGSE'`: un hijo de `fork` hereda la tabla, pero no lo suelta.
-    evento_pid: i32,
     closed: bool,
     dp_pipe_idx: u32,
     dp_tx_seq: u32,
@@ -1651,8 +1647,6 @@ impl IoObj {
             rref: [0; 8],
             nref: 0,
             ctype: 0,
-            evento: 0,
-            evento_pid: 0,
             closed: false,
             dp_pipe_idx: 0,
             dp_tx_seq: 0,
@@ -5493,12 +5487,16 @@ fn metodo_rgfx(h: &MachHdr, req: &[u8], rep: &mut [u8]) -> Option<usize> {
     let (ctype, ent, si, evento) = {
         let mut st = IO_LOCK.bloquear();
         st.io_init();
-        let si = st.obj_idx_by_port(h.remote)?;
-        let obj = st.o[si];
-        if obj.kind != K_CONNECT || obj.closed || obj.ent < 0 || st.e[obj.ent as usize].cls_bytes() != b"TahoeAccelerator" {
-            return None;
+        if let Some(si) = st.obj_idx_by_port(h.remote) {
+            let obj = st.o[si];
+            if obj.kind != K_CONNECT || obj.closed || obj.ent < 0 || st.e[obj.ent as usize].cls_bytes() != b"TahoeAccelerator" {
+                return None;
+            }
+            (obj.ctype, obj.ent as usize, si, 0)
+        } else {
+            drop(st);
+            (rgfx::CLIENTE_EVENTOS as i32, 0, 0, evento_de_puerto(h.remote)?)
         }
-        (obj.ctype, obj.ent as usize, si, obj.evento)
     };
     let tipo = rgfx::tipo_cliente(ctype as u32);
     if !matches!(tipo, TipoCliente::Rgfx | TipoCliente::Iogpu | TipoCliente::Eventos) {
@@ -5574,6 +5572,29 @@ fn metodo_rgfx(h: &MachHdr, req: &[u8], rep: &mut [u8]) -> Option<usize> {
     n0 += 4 + nsout * 8;
     rep[n0..n0 + 8].copy_from_slice(&ool_len.to_le_bytes());
     Some(n0 + 8)
+}
+
+/// El nombre en gpu-host del evento compartido de `puerto`, venga de este proceso o de otro.
+fn evento_de_puerto(puerto: u32) -> Option<u64> {
+    let (mut tipo, mut dato) = (0, 0i32);
+    // SAFETY: `kobj_lookup` solo escribe en las dos variables locales.
+    let hay = puerto != 0 && unsafe { kobj_lookup(puerto, &mut tipo, &mut dato) } != 0;
+    (hay && tipo == KO_RGFX_PUERTO).then_some(dato as u32 as u64)
+}
+
+/// `IOServiceOpen` de un cliente `'RGSE'`: un puerto del núcleo compartido, que se puede mandar a otro proceso y muere
+/// con su último derecho de envío (`ns_check_locked`). No ocupa sitio en la tabla de objetos de IOKit.
+fn abrir_puerto_evento() -> Result<u32, i32> {
+    let nombre = rgfx_ffi::abrir_puerto_evento()?;
+    let puerto = match i32::try_from(nombre) {
+        Ok(dato) => crate::port_ffi::kobj_new(KO_RGFX_PUERTO, dato),
+        Err(_) => 0,
+    };
+    if puerto == 0 {
+        rgfx_ffi::soltar_puerto_evento(nombre);
+        return Err(K_IO_RETURN_NO_MEMORY);
+    }
+    Ok(puerto)
 }
 
 /// Export (selector 10) o import (selector 11) de un puerto `'RGSE'`. El nombre lo dio el anfitrión
@@ -6602,20 +6623,18 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                 } else {
                     q.ndr();
                     let ctype = q.u32() as i32;
-                    let mut evento_nombre = 0u64;
                     let abrir_rgfx = if st.e[ent as usize].uc
                         && st.e[ent as usize].cls_bytes() == b"TahoeAccelerator"
                         && rgfx_ffi::activo()
                     {
                         match rgfx::tipo_cliente(ctype as u32) {
                             TipoCliente::Rgfx => rgfx_ffi::abrir_rgfx(),
-                            TipoCliente::Eventos => match rgfx_ffi::abrir_puerto_evento() {
-                                Ok(nombre) => {
-                                    evento_nombre = nombre;
-                                    0
-                                }
-                                Err(e) => e,
-                            },
+                            TipoCliente::Eventos => {
+                                return match abrir_puerto_evento() {
+                                    Ok(puerto) => rp_port_res(rep, h, puerto, 0),
+                                    Err(e) => rp_port_res(rep, h, 0, e),
+                                };
+                            }
                             _ => 0,
                         }
                     } else {
@@ -6627,24 +6646,10 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                         rp_port_res(rep, h, 0, abrir_rgfx)
                     } else {
                         match st.obj_new(K_CONNECT) {
-                            None => {
-                                if evento_nombre != 0 {
-                                    rgfx_ffi::soltar_puerto_evento(evento_nombre);
-                                }
-                                rp_port_res(rep, h, 0, K_IO_RETURN_NO_MEMORY)
-                            }
+                            None => rp_port_res(rep, h, 0, K_IO_RETURN_NO_MEMORY),
                             Some(ci) => {
                                 st.o[ci].ent = ent;
                                 st.o[ci].ctype = ctype;
-                                st.o[ci].evento = evento_nombre;
-                                if evento_nombre != 0 {
-                                    // El bundle solo acepta el puerto si `mach_port_type` dice
-                                    // derecho de envío y no de recepción (rgfxSendRightOnly).
-                                    // SAFETY: `getpid` no tiene precondiciones.
-                                    let yo = unsafe { getpid() };
-                                    st.o[ci].evento_pid = yo;
-                                    crate::port_ffi::kobj_bind(st.o[ci].port, KO_RGFX_PUERTO, yo);
-                                }
                                 rp_port_res(rep, h, st.o[ci].port, 0)
                             }
                         }
@@ -6655,19 +6660,13 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                 if let Some(si) = self_idx {
                     if st.o[si].kind == K_CONNECT {
                         let o = st.o[si];
-                        if !o.closed && o.ent >= 0 && st.e[o.ent as usize].cls_bytes() == b"TahoeAccelerator" && rgfx_ffi::activo() {
-                            if o.ctype as u32 == rgfx::CLIENTE_RGFX {
-                                rgfx_ffi::cerrar_rgfx();
-                            } else if o.ctype as u32 == rgfx::CLIENTE_EVENTOS
-                                && o.evento != 0
-                                // SAFETY: `getpid` no tiene precondiciones.
-                                && o.evento_pid == unsafe { getpid() }
-                            {
-                                rgfx_ffi::soltar_puerto_evento(o.evento);
-                                // SAFETY: `o.port` es el nombre registrado con `kobj_bind`.
-                                unsafe { kobj_free(o.port) };
-                                st.o[si].evento = 0;
-                            }
+                        if !o.closed
+                            && o.ent >= 0
+                            && o.ctype as u32 == rgfx::CLIENTE_RGFX
+                            && st.e[o.ent as usize].cls_bytes() == b"TahoeAccelerator"
+                            && rgfx_ffi::activo()
+                        {
+                            rgfx_ffi::cerrar_rgfx();
                         }
                         st.o[si].closed = true;
                     }
@@ -6697,6 +6696,13 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                     }
                 }
                 rp_err(rep, h, KERN_SUCCESS)
+            }
+            // `IOConnectAddClient` sobre la conexión 'RGFX': el bundle pregunta si un puerto es de un evento compartido.
+            2820 if self_idx.is_some_and(|i| st.o[i].kind == K_CONNECT && st.o[i].ctype as u32 == rgfx::CLIENTE_RGFX)
+                && rgfx_ffi::activo() =>
+            {
+                let es_evento = q.nport > 0 && evento_de_puerto(q.port[0]).is_some();
+                rp_err(rep, h, if es_evento { KERN_SUCCESS } else { K_IO_RETURN_BAD_ARGUMENT })
             }
             2820 | 2864 => rp_err(rep, h, KERN_SUCCESS),
             2863 => {

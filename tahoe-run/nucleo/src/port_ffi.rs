@@ -338,7 +338,8 @@ impl Drop for BufMalloc {
 struct NotaCola {
     items: [Note; MAX_NOTES],
     len: usize,
-    sf_lib: [(u32, u32); 64],
+    /// Objetos del núcleo sin emisores: (puerto, dato, tipo).
+    sf_lib: [(u32, u32, c_int); 64],
     sf_len: usize,
 }
 
@@ -347,14 +348,14 @@ impl NotaCola {
         Self {
             items: [Note::default(); MAX_NOTES],
             len: 0,
-            sf_lib: [(0, 0); 64],
+            sf_lib: [(0, 0, 0); 64],
             sf_len: 0,
         }
     }
 
-    fn agregar_sf(&mut self, puerto: u32, sf_id: u32) {
+    fn agregar_sf(&mut self, puerto: u32, dato: u32, tipo: c_int) {
         if self.sf_len < self.sf_lib.len() {
-            self.sf_lib[self.sf_len] = (puerto, sf_id);
+            self.sf_lib[self.sf_len] = (puerto, dato, tipo);
             self.sf_len += 1;
         }
     }
@@ -418,8 +419,12 @@ impl NotaCola {
         }
         while self.sf_len > 0 {
             self.sf_len -= 1;
-            let (puerto, sf_id) = self.sf_lib[self.sf_len];
-            crate::iokit_ffi::sf_port_no_senders(puerto, sf_id);
+            let (puerto, dato, tipo) = self.sf_lib[self.sf_len];
+            if tipo == KO_RGFX_PUERTO {
+                crate::rgfx_ffi::soltar_puerto_evento(u64::from(dato));
+            } else {
+                crate::iokit_ffi::sf_port_no_senders(puerto, dato);
+            }
         }
     }
 }
@@ -1638,22 +1643,28 @@ fn ns_trace() -> bool {
     on
 }
 
+/// Objetos del núcleo cuyos derechos de envío se cuentan en `Shold` y mueren sin emisores (el campo `pid` es su dato: el
+/// id de la IOSurface o el nombre del puerto de evento en gpu-host).
+const fn kobj_cuenta_emisores(tipo: c_int) -> bool {
+    tipo == KO_IOSURFACE || tipo == KO_RGFX_PUERTO
+}
+
 unsafe fn ns_check_locked(s: *mut Shm, port: u32, notas: &mut NotaCola) {
     // SAFETY: `shm->lk` está tomado.
     let q_idx = unsafe { find_locked(s, port) };
     let q_snap = match q_idx {
         Some(idx) => unsafe { sport_read(s, idx) },
         None => {
-            // Si el puerto es un objeto del núcleo `KO_IOSURFACE` y ya no quedan emisores,
-            // liberamos la entrada `kobjs` bajo `shm->lk` y diferimos el aviso a `iokit_ffi`.
+            // Si el puerto es un objeto del núcleo con emisores contados y ya no queda ninguno,
+            // liberamos la entrada `kobjs` bajo `shm->lk` y diferimos el aviso a su dueño.
             if !unsafe { sh_has_holders_locked(s, port) } {
                 for i in 0..MAXKOBJ {
                     let kp = unsafe { addr_of_mut!((*s).kobjs).cast::<Skobj>().add(i) };
                     let k = unsafe { kp.read() };
                     if k.name == port {
-                        if c_int::from(k.kind) == KO_IOSURFACE {
+                        if kobj_cuenta_emisores(c_int::from(k.kind)) {
                             unsafe { addr_of_mut!((*kp).name).write(0) };
-                            notas.agregar_sf(port, k.pid as u32);
+                            notas.agregar_sf(port, k.pid as u32, c_int::from(k.kind));
                         }
                         break;
                     }
@@ -1724,7 +1735,7 @@ unsafe fn sr_transition_locked(
                     for i in 0..MAXKOBJ {
                         let k = addr_of!((*s).kobjs).cast::<Skobj>().add(i).read();
                         if k.name == port {
-                            es_sf = c_int::from(k.kind) == KO_IOSURFACE;
+                            es_sf = kobj_cuenta_emisores(c_int::from(k.kind));
                             break;
                         }
                     }
@@ -3560,6 +3571,13 @@ pub unsafe extern "C" fn registered_ports_set(p: *const u32, n: c_int) {
     }
 }
 
+/// Puertos que esta tarea registró o heredó con `mach_ports_register`; ceros si no hay.
+pub(crate) fn puertos_registrados() -> [u32; 3] {
+    let mut st = REG_PORTS.bloquear();
+    ensure_reg_init(&mut st);
+    if st.known { st.local } else { [0; 3] }
+}
+
 fn registered_port(i: usize) -> u32 {
     {
         let mut st = REG_PORTS.bloquear();
@@ -4304,7 +4322,7 @@ unsafe fn kobj_reclaim_locked(s: *mut Shm) -> c_int {
         let k = unsafe { kp.read() };
         let ty = c_int::from(k.kind);
         if k.name == 0
-            || (ty != KO_TASK && ty != KO_TASK_NAME && ty != KO_THREAD && ty != KO_FILEPORT && ty != KO_RGFX_PUERTO)
+            || (ty != KO_TASK && ty != KO_TASK_NAME && ty != KO_THREAD && ty != KO_FILEPORT)
         {
             continue;
         }
@@ -4405,48 +4423,6 @@ pub extern "C" fn kobj_make(kind: c_int, pid: i32) -> u32 {
     };
     unlock(s);
     r
-}
-
-/// Registra `name` (ya asignado con `alloc_port`) como objeto del núcleo `kind`. `mach_port_type`
-/// lo ve como derecho de envío, que es lo que un user client tiene en la tarea.
-#[no_mangle]
-pub extern "C" fn kobj_bind(name: u32, kind: c_int, pid: i32) -> c_int {
-    if name == 0 {
-        return 0;
-    }
-    let s = lock();
-    // SAFETY: `shm->lk` está tomado.
-    let ok = unsafe {
-        let mut puesto = false;
-        for i in 0..MAXKOBJ {
-            let kp = addr_of_mut!((*s).kobjs).cast::<Skobj>().add(i);
-            if addr_of!((*kp).name).read() == name {
-                puesto = true;
-                break;
-            }
-        }
-        if !puesto {
-            for pass in 0..2 {
-                if pass == 1 && kobj_reclaim_locked(s) == 0 {
-                    break;
-                }
-                for i in 0..MAXKOBJ {
-                    let kp = addr_of_mut!((*s).kobjs).cast::<Skobj>().add(i);
-                    if addr_of!((*kp).name).read() == 0 {
-                        kp.write(Skobj { name, kind: kind as u16, pid });
-                        puesto = true;
-                        break;
-                    }
-                }
-                if puesto {
-                    break;
-                }
-            }
-        }
-        puesto
-    };
-    unlock(s);
-    c_int::from(ok)
 }
 
 #[no_mangle]

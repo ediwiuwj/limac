@@ -50,7 +50,7 @@ pub const KO_AUDIT_SESSION: c_int = 6;
 pub const KO_PSET: c_int = 7;
 /// Puerto Mach de una IOSurface (`IOSurfaceCreateMachPort`); el dato es el id de la superficie.
 pub const KO_IOSURFACE: c_int = 8;
-/// Puerto de un cliente `'RGSE'`: solo derecho de envío, como un user client de IOKit.
+/// Puerto de un cliente `'RGSE'` (evento compartido): solo derecho de envío; el dato es su nombre en gpu-host.
 pub const KO_RGFX_PUERTO: c_int = 9;
 
 /// Base de descriptores internos reservados al emulador (`tahoe.h`).

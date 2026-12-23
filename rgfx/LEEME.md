@@ -75,10 +75,10 @@ Falta:
 - probarlo de punta a punta con la raíz de macOS (una app Metal real con el bundle);
 - IOSurface en su sitio (la "surface RAM" del anfitrión): hoy el bloque de superficie 0x109 devuelve lo que diga
   gpu-host, y las superficies de TahoeAccelerator siguen siendo las de LiMac;
-- eventos compartidos entre procesos: el puerto ('RGSE') ya se abre, exporta e importa en gpu-host dentro del mismo
-  proceso, pero otro proceso que reciba el puerto aún no sabe a qué evento corresponde;
-- soltar ese puerto cuando el bundle solo hace `mach_port_deallocate` (sin `IOServiceClose`): el nombre se queda en
-  gpu-host hasta que este termina, y la entrada del puerto hasta que muere el proceso;
+- eventos compartidos por NSXPC de verdad: el puerto ('RGSE') es un objeto compartido del núcleo (`KO_RGFX_PUERTO`)
+  cuyo dato es su nombre en gpu-host, así que cualquier proceso que lo reciba en un mensaje Mach lo reconoce
+  (`metalprobe memoria` lo prueba con un segundo proceso). Cuando nadie tiene ya un derecho de envío, el núcleo avisa a
+  gpu-host para que suelte el nombre, aunque el bundle solo haga `mach_port_deallocate`. Falta el paso por NSXPC;
 - mostrar cuadros desde gpu-host en Linux (`display_out.hpp` es un stub; los muestra tahoe-run).
 
 ## Pendientes conocidos del bundle
