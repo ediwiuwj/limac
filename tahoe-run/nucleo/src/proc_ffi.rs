@@ -726,6 +726,17 @@ pub extern "C" fn emu_signal_has_guest_handler(linux_sig: c_int) -> c_int {
     c_int::from(SIG_HANDLER[d as usize].load(Ordering::Acquire) > 1)
 }
 
+/// Indica si `rip` cae en el texto del propio `tahoe-run` (binario estático cargado en 0x400000).
+fn rip_en_anfitrion(rip: u64) -> bool {
+    extern "C" {
+        static __executable_start: u8;
+        static etext: u8;
+    }
+    // Símbolos del enlazador: sólo se toma su dirección (no hace falta `unsafe`).
+    let (ini, fin) = (ptr::addr_of!(__executable_start) as u64, ptr::addr_of!(etext) as u64);
+    rip >= ini && rip < fin
+}
+
 /// Colector async-signal-safe de todas las señales atrapables del invitado (`SIGHUP`, `SIGINT`,
 /// `SIGQUIT`, `SIGPIPE`, `SIGALRM`, `SIGTERM`, `SIGTSTP`, `SIGCONT`, `SIGCHLD`, `SIGTTIN`,
 /// `SIGTTOU`, `SIGWINCH`, `SIGUSR1`, `SIGUSR2`, etc.).
@@ -783,7 +794,12 @@ extern "C" fn signal_collect_guest(sig: c_int, si: *mut c_void, uc: *mut c_void)
                 )
             };
             let in_restorer = rip >= restorer_start && rip < restorer_start.wrapping_add(16);
-            if !ts_raw.is_null() && !in_restorer {
+            // Una señal puede llegar justo al entrar en un manejador del anfitrión (p. ej. la primera instrucción de
+            // `on_sigsys`), antes de que éste ponga el selector en ALLOW: el selector aún dice "invitado" pero el código
+            // interrumpido es nuestro. Entregarla ahí reescribía el marco de `on_sigsys` y éste leía después el
+            // `siginfo` de la otra señal (SIGURG de Go → "SIGSYS inesperado si_code=-6"). Queda pendiente.
+            let en_anfitrion = rip_en_anfitrion(rip);
+            if !ts_raw.is_null() && !in_restorer && !en_anfitrion {
                 // SAFETY: propiedad exclusiva del hilo actual (no reentrante porque `ks.mask`
                 // bloquea las señales atrapables durante `signal_collect_guest`).
                 let ts = unsafe { &mut *ts_raw };
