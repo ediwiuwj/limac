@@ -30,6 +30,17 @@ pub fn textura_en_heap(bpp: u64, tipo: u64, ancho: u64, alto: u64, prof: u64, ni
     (redondear(total.max(1), ALIN_TEXTURA), ALIN_TEXTURA)
 }
 
+/// MTLHeapType como lo define Metal: 0 automático, 1 de colocación (placement), 2 disperso (sparse).
+pub const HEAP_AUTOMATICO: u64 = 0;
+pub const HEAP_COLOCACION: u64 = 1;
+pub const HEAP_DISPERSO: u64 = 2;
+
+/// Dónde pide el programa un recurso: solo un heap de colocación respeta el sitio (sin sitio, va en 0); los demás
+/// reparten solos.
+pub fn sitio_pedido(tipo: u64, en: Option<u64>) -> Option<u64> {
+    (tipo == HEAP_COLOCACION).then(|| en.unwrap_or(0))
+}
+
 /// Lo ocupado de un heap. Un heap automático reparte en orden (lo liberado solo vuelve a la cuenta); uno de
 /// colocación (placement) pone cada recurso donde dice el programa. Nunca se niega un recurso: si no cabe, se apunta
 /// igual (la memoria de cada recurso es suya en el servidor) y `excedido` lo dice.
@@ -151,6 +162,14 @@ mod tests {
         assert_eq!(c.reservar(16, 256, None), 0);
         // de colocación: donde diga el programa
         assert_eq!(c.reservar(16, 256, Some(1024)), 1024);
+    }
+
+    #[test]
+    fn tipos_de_heap() {
+        assert_eq!(sitio_pedido(HEAP_COLOCACION, Some(1024)), Some(1024));
+        assert_eq!(sitio_pedido(HEAP_COLOCACION, None), Some(0));
+        assert_eq!(sitio_pedido(HEAP_AUTOMATICO, Some(1024)), None);
+        assert_eq!(sitio_pedido(HEAP_DISPERSO, Some(1024)), None);
     }
 
     #[test]

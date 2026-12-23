@@ -43,8 +43,6 @@ struct Clases {
 }
 static CLASES: OnceLock<Clases> = OnceLock::new();
 
-/// MTLHeapTypePlacement: el programa dice dónde va cada recurso.
-const HEAP_COLOCACION: u64 = 2;
 
 /// Lo que ocupan los buffers y texturas vivos (currentAllocatedSize del dispositivo).
 static ASIGNADO: AtomicU64 = AtomicU64::new(0);
@@ -125,7 +123,7 @@ extern "C-unwind" fn dev_asignado(_this: Id, _cmd: Sel) -> u64 {
 /// Apunta en el heap un recurso de `tam` bytes; da su desplazamiento.
 fn reservar(heap: Id, tam: u64, alin: u64, en: Option<u64>) -> Option<u64> {
     let h = estado::<Heap>(heap)?;
-    let en = if h.tipo == HEAP_COLOCACION { Some(en.unwrap_or(0)) } else { None };
+    let en = ml::sitio_pedido(h.tipo, en);
     let mut c = h.cuenta.lock().unwrap_or_else(|e| e.into_inner());
     let off = c.reservar(tam, alin, en);
     if c.excedido() {

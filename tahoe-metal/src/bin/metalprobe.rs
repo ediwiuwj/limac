@@ -403,8 +403,9 @@ fn memoria(d: Id) -> i32 {
         let heap_c: Id = objc::m1(d, "newHeapWithDescriptor:", hdc);
         ver(!heap_c.is_null(), "heap de colocación");
         if !heap_c.is_null() {
-            let c1: Id = objc::m3(heap_c, "newBufferWithLength:options:offset:", 1000u64, OPC_PRIVATE, 0u64);
+            // El segundo sitio se pide primero: un heap que repartiera solo lo pondría en 0 y se notaría.
             let c2: Id = objc::m3(heap_c, "newBufferWithLength:options:offset:", 1000u64, OPC_PRIVATE, paso_b);
+            let c1: Id = objc::m3(heap_c, "newBufferWithLength:options:offset:", 1000u64, OPC_PRIVATE, 0u64);
             let sitio_t = subir(2 * paso_b, st.align);
             let ct: Id = objc::m2(heap_c, "newTextureWithDescriptor:offset:", td, sitio_t);
             for (r, sitio, que) in [(c1, 0, "buffer"), (c2, paso_b, "buffer"), (ct, sitio_t, "textura")] {

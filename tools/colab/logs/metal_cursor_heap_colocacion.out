@@ -1,0 +1,40 @@
+# Heap de colocación (MTLHeapTypePlacement = 1) en tahoe-metal: prueba en Cursor (Linux x86_64, llvmpipe), 23 dic 2026
+# Antes: memoria.rs tenía HEAP_COLOCACION = 2 (eso es MTLHeapTypeSparse), así que un heap de colocación se repartía solo.
+# La prueba de metalprobe no lo veía porque pedía los sitios en orden (0 y luego 1024), igual que el reparto automático.
+# Ahora: la constante vive en memoria_logica.rs (sitio_pedido + prueba tipos_de_heap) y metalprobe pide primero el
+# buffer en 1024 y luego el de 0.
+
+## Local (contenedor Linux): rustc --edition 2021 --test tahoe-metal/src/memoria_logica.rs
+test result: ok. 5 passed; 0 failed
+
+## Cursor, ruta propia de LiMac (TAHOE_METAL sin TAHOE_RGFX; tahoe-gpu servir con llvmpipe)
+### con la constante vieja (2): la prueba nueva ahora lo detecta
+  FALLO heap de colocación: buffer en 0 (heapOffset Some(1024))
+  FALLO heap de colocación: buffer en 1024 (heapOffset Some(0))
+memoria: 2 fallos, 1 pendientes conocidos
+### con la constante corregida (1)
+MTLCreateSystemDefaultDevice: TahoeMTLDevice «Tahoe GPU (llvmpipe (LLVM 20.1.2, 256 bits))»
+  ok    heap automático: heapOffset 0 y 1024
+  ok    heap de colocación
+  ok    heap de colocación: buffer en 0 (heapOffset Some(0))
+  ok    heap de colocación: buffer en 1024 (heapOffset Some(1024))
+  ok    heap de colocación: textura en 4096 (heapOffset Some(4096))
+  ok    newSharedEventHandle entre procesos: waitUntilSignaledValue:42
+  ok    oyente entre procesos oye 42 (42)
+  PEND  eventPort y newSharedEventWithMachPort: (sin ellos no se prueba entre procesos)
+  ok    newResidencySetWithDescriptor:error:
+memoria: CORRECTO, 1 pendientes conocidos
+
+## Cursor, ruta de iDroid (TAHOE_RGFX, reims-graphics.bundle): s/probar_eventos.sh con el cambio
+# Aquí el heap lo maneja el bundle de reims-vgpu, no memoria.rs; sirve para ver que nada se rompió.
+rc_build=0 rc_metal=0 rc_test=0
+test result: ok. 212 passed; 0 failed (cargo test --lib, tahoe-run/nucleo)
+render: CORRECTO; cómputo: CORRECTO; copia (blit): CORRECTA; profundidad: 0 fallos; msaa: 0 fallos
+memoria 8 de 8: CORRECTO, 3 pendientes conocidos
+      8   ok    heap de colocación: buffer en 0 (heapOffset Some(0))
+      8   ok    heap de colocación: buffer en 1024 (heapOffset Some(1024))
+      8   ok    heap de colocación: textura en 2048 (heapOffset Some(2048))
+  ok    evento entre procesos: el otro proceso señala 142 (142)
+  ok    soltar un evento suelta su puerto
+
+## Mac real (Grok-Build.local): sin probar el orden nuevo; estaba apagada.
