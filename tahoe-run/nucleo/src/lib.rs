@@ -24,6 +24,7 @@ mod errno_ffi;
 pub mod archivos;
 mod archivos_ffi;
 pub mod dsmos;
+pub mod parche_bash;
 mod dsmos_ffi;
 pub mod fileport;
 mod fileport_ffi;

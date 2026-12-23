@@ -1,0 +1,32 @@
+# Parche en memoria de Apple Bash 3.2.57 para trap_cruzado
+# Fecha: 2026-12-23 (UTC)
+# Máquina: VM de Cursor, x86_64, macOS 26.7.4 completo en /home/ubuntu/lm/macos
+# Base: rama Metal 3547d80 + parche (parche_bash.rs, lib.rs, main_ffi.rs)
+# Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25)
+# Nota: la primera compilación usó rustc 1.83.0 del sistema y falló por
+#       strict_provenance en proc_info.rs; con el rustup del usuario compiló.
+
+== Compilación ==
+tahoe-run/build.sh: rc_build=0
+cargo test --lib: test result: ok. 212 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+== tools/probar-shell.py ==
+26 casos, "aprobado": true en los 26
+trap_cruzado: aprobado true, retorno 0, timeout false
+(La suite fija su propio entorno, así que TAHOE_SIN_PARCHE_BASH no le llega;
+ la comparación sin parche se hizo a mano, abajo.)
+
+== trap_cruzado directo (tahoe-run cache dyld bash --noprofile --norc -c) ==
+con parche: rc=0   salida=OK   traza "parche de traps cruzados de bash 3.2 aplicado"
+sin parche (TAHOE_SIN_PARCHE_BASH=1): rc=139   sin salida   sin traza del parche
+
+== tools/probar-senales-externas.py ==
+{"senal": "USR2", "enviado": true, "aprobado": true, "retorno": 0}  (última línea; script con salida 0)
+
+== tools/probar-shell-pty.py ==
+En segundo plano (nohup setsid ... &): base y Ctrl-C en prompt aprobados;
+  Ctrl-C en primer plano y Ctrl-Z/jobs/bg/fg FALLO. Es el mismo efecto ya
+  visto en paso5: un proceso lanzado con & hereda SIGINT ignorado.
+En primer plano:
+PTY Ctrl-C foreground: APROBADO
+PTY Ctrl-Z/jobs/bg/fg: APROBADO

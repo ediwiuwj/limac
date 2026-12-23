@@ -2270,6 +2270,15 @@ fn load_macho(path: *const c_char, slide: u64) -> LoadedImage {
                         dsmos_unprotect(addr as usize as *mut u8, s.fileoff, s.filesize, path);
                     }
                     t_dsmos += elapsed_ms(q2, now_mono());
+                    if s.fileoff == 0
+                        && cstr_slice_to_bytes(&s.segname) == b"__TEXT"
+                        && getenv(c"TAHOE_SIN_PARCHE_BASH".as_ptr()).is_null()
+                    {
+                        let texto = core::slice::from_raw_parts_mut(addr as usize as *mut u8, s.filesize as usize);
+                        if crate::parche_bash::parchear_trap(texto) && !getenv(c"TAHOE_TRACE".as_ptr()).is_null() {
+                            logf_(c"tahoe-run: %s: parche de traps cruzados de bash 3.2 aplicado\n".as_ptr(), path);
+                        }
+                    }
                     let q3 = now_mono();
                     mprotect(addr as usize as *mut c_void, maplen as usize, prot);
                     t_prot += elapsed_ms(q3, now_mono());

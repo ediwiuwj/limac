@@ -2,9 +2,12 @@
 
 ## Estado
 
-**Posible bug de Bash 3.2, pendiente de reproducción independiente.** No se ha
-cambiado el emulador para ocultarlo. No se considera aprobada esta regresión.
-No hubo compilación local ni commits durante esta investigación.
+**Corregido en la rama Metal con un parche en memoria (23 de diciembre de 2026).**
+El fallo es de Apple Bash 3.2.57, no del emulador. `tahoe-run` corrige ese bash
+al cargarlo; el binario en disco no cambia. Ver «Parche en memoria» al final.
+Con `TAHOE_SIN_PARCHE_BASH=1` se carga el bash original y el fallo 139 vuelve.
+
+Historia de la investigación:
 
 El coordinador observó FAIL 139 en `trap_cruzado`, revisión `80cb7ab`,
 Actions run `42583758088` (23/24 regresiones y PTY aprobado). Se reprodujo
@@ -89,3 +92,31 @@ confirmado de Bash, y falta la validación cruzada de entrega/contexto en
 `signalprobe` que ejecuta el coordinador. No se ha ejecutado ese probe en esta
 investigación. Bloquear artificialmente todas las señales mientras una esté
 bloqueada no sería una corrección legítima de las máscaras Darwin/POSIX.
+
+## Parche en memoria (rama Metal, 23 de diciembre de 2026)
+
+`run_pending_traps` corre el cuerpo del trap con `parse_and_execute` y solo
+después pone `pending_traps[sig] = 0` (instrucción en `0x10003e85b`). Si una
+señal anidada llega mientras corre el cuerpo, la siguiente vuelta vuelve a ver
+la misma señal pendiente y repite el trap hasta agotar la pila.
+
+`tahoe-run/nucleo/src/parche_bash.rs` reordena los 54 bytes de `savestring`
+que empiezan en `__TEXT+0x3e810`: mantiene `trap_list[sig]` en `r12`, llama a
+`strlen`, `xmalloc` y `strcpy` con los mismos destinos y añade
+`andl $0, pending_traps[sig]` antes de `parse_and_execute`. Así la entrada se
+borra antes de correr el trap, como hacen las versiones nuevas de bash.
+
+`load_macho` lo aplica al segmento `__TEXT` de cada Mach-O, pero solo cambia
+algo si encuentra los 54 bytes exactos y las instrucciones vecinas esperadas.
+Esto cubre el `/bin/bash` x86_64 de macOS 26.7.4 y el de Recovery, que tienen
+las mismas direcciones. Cualquier otro binario queda igual.
+
+- Desactivarlo: `TAHOE_SIN_PARCHE_BASH=1`.
+- Ver cuándo se aplica: `TAHOE_TRACE=1` escribe
+  «parche de traps cruzados de bash 3.2 aplicado».
+
+Validación en la VM de Cursor (macOS 26.7.4 completo, `rustc 1.100.1`):
+`cargo test --lib` 212/212; `probar-shell.py` 26/26 con `trap_cruzado`
+aprobado; la misma orden con `TAHOE_SIN_PARCHE_BASH=1` termina con 139;
+señales externas aprobadas y PTY 4/4 en primer plano. Log:
+`tools/colab/logs/metal_cursor_parche_bash.out`.

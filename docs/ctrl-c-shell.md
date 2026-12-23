@@ -68,7 +68,7 @@ pasaron, pero no cubren la gestión completa de grupos ni todas las carreras.
 - Probar procesos foreground/background con distintos grupos y Ctrl-Z/CONT;
   la prueba actual cubre un sleep sencillo y no equivale a control de trabajos
   completo.
-- Mantener visible `trap_cruzado` de Bash 3.2; no reclasificarlo como pase.
+- `trap_cruzado` de Bash 3.2 pasa en la rama Metal gracias al parche en memoria (`parche_bash.rs`); con `TAHOE_SIN_PARCHE_BASH=1` se ve el fallo original.
 
 Las pruebas compiladas y PTY se ejecutaron localmente con artefactos de Actions,
 sin compilación local. No se ha validado cada ruta de metadata/IGN/DFL ni se
