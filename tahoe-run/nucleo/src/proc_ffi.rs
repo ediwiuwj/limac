@@ -5457,6 +5457,110 @@ unsafe extern "C" fn bsd_workq_kernreturn(c: *mut Ctx) -> c_long {
 
 // ---------------------------------------------------------------- ulock, ptrace y stubs menores
 
+// ---- iopolicysys (BSD 322) ----
+// `getiopolicy_np` lee `iop_policy` de la estructura que rellena el núcleo; si la
+// llamada no la toca queda basura de la pila (NSFileCoordinator abortaba porque
+// la política de materializar archivos «dataless» por hilo no valía OFF).
+const IOPOL_CMD_GET: i32 = 0;
+const IOPOL_CMD_SET: i32 = 1;
+const IOPOL_SCOPE_PROCESS: i32 = 0;
+const IOPOL_SCOPE_THREAD: i32 = 1;
+const IOPOL_SCOPE_DARWIN_BG: i32 = 2;
+const IOPOL_TIPOS: usize = 32;
+
+core::arch::global_asm!(r#"
+.section .tbss,"awT",@nobits
+.balign 4
+tahoe_iopol_tls_block:
+    .zero 128
+.size tahoe_iopol_tls_block, 128
+.text
+.globl tahoe_iopol_tls
+.type tahoe_iopol_tls,@function
+tahoe_iopol_tls:
+    movq %fs:0, %rax
+    leaq tahoe_iopol_tls_block@tpoff(%rax), %rax
+    ret
+.size tahoe_iopol_tls, .-tahoe_iopol_tls
+"#, options(att_syntax));
+extern "C" {
+    fn tahoe_iopol_tls() -> *mut [i32; IOPOL_TIPOS];
+}
+
+static IOPOL_PROC: [core::sync::atomic::AtomicI32; IOPOL_TIPOS] =
+    [const { core::sync::atomic::AtomicI32::new(0) }; IOPOL_TIPOS];
+static IOPOL_BG: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// Política guardada para `(ámbito, tipo)`; `None` si el par no es válido.
+fn iopol_ranura(scope: i32, tipo: i32) -> Option<IopolRanura> {
+    if scope == IOPOL_SCOPE_DARWIN_BG {
+        return Some(IopolRanura::Bg);
+    }
+    let t = usize::try_from(tipo).ok().filter(|&t| t < IOPOL_TIPOS)?;
+    match scope {
+        IOPOL_SCOPE_PROCESS => Some(IopolRanura::Proc(t)),
+        IOPOL_SCOPE_THREAD => Some(IopolRanura::Hilo(t)),
+        _ => None,
+    }
+}
+
+enum IopolRanura {
+    Proc(usize),
+    Hilo(usize),
+    Bg,
+}
+
+impl IopolRanura {
+    fn leer(&self) -> i32 {
+        use core::sync::atomic::Ordering;
+        match *self {
+            IopolRanura::Proc(t) => IOPOL_PROC[t].load(Ordering::Relaxed),
+            // SAFETY: bloque TLS propio del hilo, alineado y de `IOPOL_TIPOS` enteros.
+            IopolRanura::Hilo(t) => unsafe { (*tahoe_iopol_tls())[t] },
+            IopolRanura::Bg => IOPOL_BG.load(Ordering::Relaxed),
+        }
+    }
+    fn fijar(&self, v: i32) {
+        use core::sync::atomic::Ordering;
+        match *self {
+            IopolRanura::Proc(t) => IOPOL_PROC[t].store(v, Ordering::Relaxed),
+            // SAFETY: bloque TLS propio del hilo, alineado y de `IOPOL_TIPOS` enteros.
+            IopolRanura::Hilo(t) => unsafe { (*tahoe_iopol_tls())[t] = v },
+            IopolRanura::Bg => IOPOL_BG.store(v, Ordering::Relaxed),
+        }
+    }
+}
+
+/// # Safety
+/// `c` es un puntero válido a `struct ctx`.
+unsafe extern "C" fn bsd_iopolicysys(c: *mut Ctx) -> c_long {
+    // SAFETY: `c` proviene del despachador de syscalls.
+    let (cmd, p) = unsafe { ((*c).a[0] as i32, (*c).a[1]) };
+    // struct _iopol_param_t { int iop_scope; int iop_iotype; int iop_policy; }
+    let leidos = leer_u32(p).and_then(|s| leer_u32(p + 4).map(|t| (s as i32, t as i32)));
+    let (scope, tipo) = match leidos {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Some(ranura) = iopol_ranura(scope, tipo) else {
+        return -D_EINVAL;
+    };
+    match cmd {
+        IOPOL_CMD_GET => match escribir_u32(p + 8, ranura.leer() as u32) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+        IOPOL_CMD_SET => match leer_u32(p + 8) {
+            Ok(v) => {
+                ranura.fijar(v as i32);
+                0
+            }
+            Err(e) => e,
+        },
+        _ => -D_EINVAL,
+    }
+}
+
 /// # Safety
 /// `c` es un puntero válido a `struct ctx`.
 unsafe extern "C" fn bsd_noop(_c: *mut Ctx) -> c_long {
@@ -5957,7 +6061,7 @@ pub extern "C" fn emu_proc_init() {
         reg_bsd(550, bsd_map_with_linking_stub);
         reg_bsd(96, bsd_setpriority);
         reg_bsd(100, bsd_getpriority);
-        reg_bsd(322, bsd_noop);
+        reg_bsd(322, bsd_iopolicysys);
         reg_bsd(331, bsd_noop);
         reg_bsd(111, bsd_sigsuspend);
         reg_bsd(410, bsd_sigsuspend);
@@ -6009,5 +6113,24 @@ pub extern "C" fn emu_proc_init() {
         reg_bsd(266, bsd_shm_open);
         reg_bsd(54, bsd_ioctl_stub);
         reg_bsd(366, bsd_bsdthread_register);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_iopol {
+    use super::*;
+
+    #[test]
+    fn iopolicy_por_hilo_se_guarda_y_no_se_mezcla_entre_hilos() {
+        // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES = 3, OFF = 1.
+        let r = iopol_ranura(IOPOL_SCOPE_THREAD, 3).unwrap();
+        assert_eq!(r.leer(), 0);
+        r.fijar(1);
+        assert_eq!(r.leer(), 1);
+        let otro = std::thread::spawn(|| iopol_ranura(IOPOL_SCOPE_THREAD, 3).unwrap().leer()).join().unwrap();
+        assert_eq!(otro, 0);
+        assert!(iopol_ranura(IOPOL_SCOPE_PROCESS, 3).is_some());
+        assert!(iopol_ranura(7, 3).is_none());
+        assert!(iopol_ranura(IOPOL_SCOPE_THREAD, IOPOL_TIPOS as i32).is_none());
     }
 }
