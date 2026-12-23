@@ -2622,10 +2622,26 @@ fn do_stat(c: *mut Ctx, mut follow: bool) -> c_long {
     if p.first() == Some(&b'/') {
         fid_note(s.st_ino, &p[..n]);
     }
+    dueno_de_servicio(&mut s, hp);
     // SAFETY: `hp` termina en NUL dentro de `b`.
     let fl = unsafe { tahoe_flags_path(hp.as_ptr().cast()) };
     put_stat(a1, &s, fl);
     0
+}
+
+/// Si el archivo es del usuario de Linux (macOS lo vería de `root`) y está en una carpeta de servicio conocida, le da
+/// el dueño que tiene en macOS (ver `propietarios`).
+fn dueno_de_servicio(s: &mut LinuxStat, hp: &[u8]) {
+    // SAFETY: `getuid` no recibe punteros.
+    if s.st_uid != unsafe { getuid() } {
+        return;
+    }
+    let mut gp = [0u8; 4096];
+    let n = host_a_guest(hp, &mut gp);
+    if let Some((u, g)) = crate::propietarios::dueno_conocido(&gp[..n]) {
+        s.st_uid = u;
+        s.st_gid = g;
+    }
 }
 
 /// # Safety

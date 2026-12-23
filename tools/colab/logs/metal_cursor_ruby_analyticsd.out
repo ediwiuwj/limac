@@ -1,0 +1,32 @@
+ruby con launchd: 90-100 s de espera por la carpeta de analyticsd (23 dic 2026, máquina de Cursor)
+
+Síntoma
+  Con el arranque completo (--launchd), `/usr/bin/ruby -e 1` tardaba 92-100 s (28 s con la traza Mach puesta),
+  con 0,17 s de CPU. Sin launchd tarda 1 s.
+
+Causa
+  1. ruby deja constancia de su uso (asl -> com.apple.analyticsd.messagetracer): crea un puerto de conexión
+     (construct con MPO_CONNECTION_PORT, opt = puerto de servicio), lo manda al servicio y espera respuesta por un
+     xpc pipe.
+  2. El servicio lo tiene launchd hasta que analyticsd se registra. analyticsd lo hace a los ~90 s: en main()
+     comprueba con stat() que /private/var/db/analyticsd sea de su UID (_analyticsd, 263) con rwx para el dueño;
+     si no, sleep(10) y lo reintenta, hasta 10 veces (pila: main -> sleep; desensamblado de main).
+  3. En tahoe-run todos los archivos del sistema extraído se ven de root (guest_uid), así que la comprobación
+     nunca pasa. Al terminar los reintentos analyticsd sigue sin su base de datos y, al recibir la conexión de
+     ruby, aborta: "XPC API Misuse: Given object not of required type. Given: nil, required: OS_xpc_connection".
+     ruby recibe el aviso de envío único, reintenta a un puerto muerto (MIG_BAD_ID) y sale.
+
+Arreglo (tahoe-run/nucleo)
+  propietarios.rs: tabla de carpetas de servicios con el dueño que tienen en macOS (de momento
+  /var/db/analyticsd -> 263:263, con o sin /private, y lo que contengan). fs_ffi.rs do_stat: si el archivo es del
+  usuario de Linux y está en esa tabla, stat/lstat devuelven ese dueño.
+
+Resultados en Cursor (revisión Metal 84c2ee1 + este cambio)
+  build.sh rc=0; cargo test --lib 213/213 (nueva: propietarios::tests::carpeta_de_analyticsd_y_su_contenido).
+  _analyticsd en /etc/passwd del sistema: 263:263.
+  Antes:  ruby1 92 s, ruby2 100 s, ruby3 100 s; analyticsd abortaba al recibir la conexión.
+  Después (5 seguidos, ruby -e "puts 1+1"): rc=0 y 1, 0, 0, 0, 1 s; imprime 2.
+          stat -f "%Su:%Sg %Sp": /var/db/analyticsd -> _analyticsd:_analyticsd drwxr-xr-x; /var/db -> root:wheel.
+          Otra pasada con hang.sh: r1=0 y r2=0, los dos terminados antes de 45 s.
+  Pendiente: en la primera de 3 pasadas el segundo ruby no terminó en 300 s (el primero tardó 0 s); no se
+  repitió en las 7 ejecuciones siguientes. Sin pila de esa vez.

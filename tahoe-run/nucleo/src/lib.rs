@@ -56,6 +56,7 @@ mod port_ffi;
 pub mod mach_notificacion;
 mod mach_notificacion_ffi;
 pub mod mach_cola;
+pub mod propietarios;
 mod mach_cola_ffi;
 pub mod mach_derechos;
 mod mach_derechos_ffi;
