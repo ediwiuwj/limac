@@ -247,6 +247,7 @@ extern "C" {
     fn chmod(path: *const c_char, mode: c_uint) -> c_int;
     fn chdir(path: *const c_char) -> c_int;
     fn fchdir(fd: c_int) -> c_int;
+    fn unshare(flags: c_int) -> c_int;
     fn dup(oldfd: c_int) -> c_int;
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
@@ -4185,6 +4186,66 @@ unsafe extern "C" fn bsd_fchdir(c: *mut Ctx) -> c_long {
     if r < 0 { err_darwin() } else { 0 }
 }
 
+/// `CLONE_FS` de Linux: separa el directorio actual (y `umask`/raíz) del hilo que llama.
+const CLONE_FS: c_int = 0x200;
+
+/// Da al hilo que llama un directorio actual propio, como el `uu_cdir` de XNU. Repetirlo no hace daño:
+/// si el hilo ya tiene el suyo, Linux solo lo copia.
+fn cwd_propio_del_hilo() -> Result<(), c_long> {
+    // SAFETY: `unshare(CLONE_FS)` solo toca el `fs_struct` del hilo que llama.
+    if unsafe { unshare(CLONE_FS) } < 0 { Err(err_darwin()) } else { Ok(()) }
+}
+
+/// `__pthread_chdir(path)` (BSD 348): cambia el directorio actual solo de este hilo.
+///
+/// # Safety
+/// `c` es un puntero válido a `struct ctx`.
+unsafe extern "C" fn bsd_pthread_chdir(c: *mut Ctx) -> c_long {
+    // SAFETY: `c` es válido.
+    let a0 = unsafe { (*c).a[0] };
+    let mut p = [0u8; 4096];
+    let n = match leer_cadena_invitado(a0, &mut p) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let mut b = [0u8; 4200];
+    let hp = resolve_bytes(&p[..n], &mut b);
+    if let Err(e) = cwd_propio_del_hilo() {
+        return e;
+    }
+    // SAFETY: `hp` termina en NUL.
+    let r = unsafe { chdir(hp.as_ptr().cast()) };
+    if r < 0 { err_darwin() } else { 0 }
+}
+
+/// `__pthread_fchdir(fd)` (BSD 349): como `fchdir` pero solo para este hilo. Con `fd == -1` el hilo
+/// vuelve al directorio del proceso, que en Linux es el del hilo principal (`/proc/self/cwd`).
+///
+/// # Safety
+/// `c` es un puntero válido a `struct ctx`.
+unsafe extern "C" fn bsd_pthread_fchdir(c: *mut Ctx) -> c_long {
+    // SAFETY: `c` es válido.
+    let fd = unsafe { (*c).a[0] } as c_int;
+    if let Err(e) = cwd_propio_del_hilo() {
+        return e;
+    }
+    if fd == -1 {
+        // SAFETY: ruta fija terminada en NUL.
+        let d = unsafe { open(c"/proc/self/cwd".as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+        if d < 0 {
+            return err_darwin();
+        }
+        // SAFETY: `d` es un descriptor propio que se cierra enseguida.
+        let r = unsafe { fchdir(d) };
+        // SAFETY: `d` lo abrimos arriba y nadie más lo usa.
+        unsafe { close(d) };
+        return if r < 0 { err_darwin() } else { 0 };
+    }
+    // SAFETY: `fchdir` no recibe punteros.
+    let r = unsafe { fchdir(fd) };
+    if r < 0 { err_darwin() } else { 0 }
+}
+
 static DEV_SYNTH: [AtomicBool; 4096] = [const { AtomicBool::new(false) }; 4096];
 static VOL_SYNTH: [AtomicBool; 4096] = [const { AtomicBool::new(false) }; 4096];
 static AUDIO_SYNTH: [AtomicBool; 4096] = [const { AtomicBool::new(false) }; 4096];
@@ -5369,6 +5430,8 @@ pub extern "C" fn emu_fs_init() {
         reg_bsd(228, bsd_fgetattrlist);
         reg_bsd(12, bsd_chdir);
         reg_bsd(13, bsd_fchdir);
+        reg_bsd(348, bsd_pthread_chdir);
+        reg_bsd(349, bsd_pthread_fchdir);
         reg_bsd(344, bsd_getdirentries64);
         reg_bsd(461, bsd_getattrlistbulk);
         reg_bsd(41, bsd_dup);
