@@ -1,0 +1,18 @@
+# Servidor de audio en Rust (tahoe-audio-srv) contra el de Python, en Cursor (Linux x86_64, 23 dic 2026)
+# Misma entrada: 2 conexiones con cabecera TAUD 48 kHz 2 canales f32, tono de 440 Hz con silencios,
+# un canal que satura (pico 1.2), enviada en pedazos irregulares (1 a 20000 bytes), y una cabecera mala al final.
+# Ambos con --wav --stats; se paran con SIGTERM.
+81c4d7869451da44b0bb7d24d03ecd7a9d11771001e84cf212bd81159732d12f  viejo_audio_srv.py (igual a tools/tahoe_audio_srv.py)
+build rc=0
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+uso: tahoe-audio-srv [-h] [--backend {auto,pipewire,pulse,alsa,wav,null}] [--wav WAV] [--stats] sock
+tahoe-audio-srv: error: el argumento --backend: opcion invalida: 'otro'
+py socket 666
+py salida=0
+TAHOE_AUDIO_STATS frames=96000 nonzero_frames=47920 peak=1.2000 rms=0.3375
+rs socket 666
+rs salida=0
+TAHOE_AUDIO_STATS frames=96000 nonzero_frames=47920 peak=1.2000 rms=0.3375
+WAV IDENTICOS (384044 bytes)
+STATS IDENTICAS
+sin pw-cat/pacat/aplay en Cursor (no se probó la reproducción en vivo)

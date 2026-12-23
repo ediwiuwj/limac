@@ -3,7 +3,7 @@
 Audio real de macOS 26 (`coreaudiod`) sobre Linux (PipeWire, PulseAudio, ALSA o captura WAV), con el driver del invitado 100 % en Rust `no_std`. Dos piezas:
 
 - **tahoe-audio** (esta carpeta): un `AudioServerPlugIn` (`TahoeAudio.driver`) que corre *dentro* de `Core-Audio-Driver-Service` / `coreaudiod`. Es un Mach-O `x86_64` compilado en Linux sin Xcode ni el SDK de Apple (`tahoe-audio/libSystem.tbd` solo declara 16 símbolos públicos de `libSystem.B.dylib`). Expone el dispositivo **Tahoe Linux Audio** (estéreo 48 kHz `Float32` intercalado, con controles de volumen y silencio) y envía cada ciclo de mezcla (`DoIOOperation(WriteMix)`) por socket Unix en el hilo de tiempo real sin asignaciones dinámicas.
-- **tools/tahoe_audio_srv.py**: el servidor receptor en Linux. Detecta automáticamente `pw-cat` (PipeWire) → `pacat` (PulseAudio) → `aplay` (ALSA), y admite `--wav <ruta> --stats` para verificación reproducible y headless.
+- **tahoe-audio-srv/** (en Rust, sin dependencias; `cargo build --release`): el servidor receptor en Linux, parte de la capa de compatibilidad. Detecta automáticamente `pw-cat` (PipeWire) → `pacat` (PulseAudio) → `aplay` (ALSA), y admite `--wav <ruta> --stats` para verificación reproducible y headless.
 
 ## Cómo lo encuentra macOS
 

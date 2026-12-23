@@ -317,8 +317,8 @@ Colab CPU x86_64 con RAM ampliada (~50 GiB), Linux `6.6.159+`, `rustc 1.100.1`, 
 
 ### Cambios incluidos
 
-- **Audio real CoreAudio → PipeWire/PulseAudio/ALSA/WAV (`tahoe-audio/`, `tools/tahoe_audio_srv.py`, `fs.rs`, `fs_ffi.rs`, `proc_ffi.rs`, `main_ffi.rs`, `mach_ffi.rs`, `mach_puerto.rs`, `iokit.rs`, `port_ffi.rs`, `sem_ffi.rs`):**
-  - Driver CoreAudio HAL `AudioServerPlugIn` (`TahoeAudio.driver`) que expone **Tahoe Linux Audio** (48 kHz estéreo `Float32`, volumen y silencio) y envía cada ciclo `DoIOOperation(WriteMix)` por socket Unix a `tools/tahoe_audio_srv.py` (`pw-cat` → `pacat` → `aplay` o `--wav --stats`).
+- **Audio real CoreAudio → PipeWire/PulseAudio/ALSA/WAV (`tahoe-audio/`, `tahoe-audio-srv`, `fs.rs`, `fs_ffi.rs`, `proc_ffi.rs`, `main_ffi.rs`, `mach_ffi.rs`, `mach_puerto.rs`, `iokit.rs`, `port_ffi.rs`, `sem_ffi.rs`):**
+  - Driver CoreAudio HAL `AudioServerPlugIn` (`TahoeAudio.driver`) que expone **Tahoe Linux Audio** (48 kHz estéreo `Float32`, volumen y silencio) y envía cada ciclo `DoIOOperation(WriteMix)` por socket Unix a `tahoe-audio-srv` (`pw-cat` → `pacat` → `aplay` o `--wav --stats`).
   - Overlay `TAHOE_AUDIO` + entrada sintética `/Library/Audio/Plug-Ins/HAL/TahoeAudio.driver` sin modificar la imagen de macOS, activado automáticamente en `tools/macos-shell.sh --launchd`.
   - Correcciones XNU críticas en el emulador: MIG `4900..=4903` (`memory_entry.defs`), `vm_alloc(size == 0)` (`KERN_SUCCESS`), `thread_policy_get`/`set` (`THREAD_STANDARD_POLICY` vs `THREAD_TIME_CONSTRAINT_POLICY` para `CoreAudio::IsIOThread`), semáforos Mach compartidos entre procesos en `/dev/shm/tahoe.<owner>.sem` (capacidad `4096` con recuperación automática de ranuras de tareas muertas), y alias de sub-entradas en `mach_make_memory_entry_64` mediante enlaces duros tmpfs + desplazamiento de página en `Sport` (mantiene `size_of::<Sport>() == 208` bytes), evitando desconectar las páginas compartidas del búfer circular de `coreaudiod`.
 - **Portapapeles nativo (`tools/macos-shell.sh`):** auto-bootstrap de `/System/Library/LaunchAgents/com.apple.pboard.plist` al arrancar `launchd`.

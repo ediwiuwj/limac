@@ -222,11 +222,12 @@ start_gpu_server() {
 start_audio_server() {
 	[ -n "${TAHOE_AUDIO:-}" ] && [ "${TAHOE_AUDIO}" != 0 ] || return
 	[ -S "${TAHOE_AUDIO_SOCK:-}" ] && return
-	[ -f "$TOOLS/tahoe_audio_srv.py" ] || return
+	local srv="$TOOLS/../tahoe-audio-srv/target/release/tahoe-audio-srv"
+	if [ ! -x "$srv" ]; then echo "falta $srv: compila tahoe-audio-srv (cargo build --release)" >&2; return; fi
 	local extra=()
 	[ -n "${TAHOE_AUDIO_WAV:-}" ] && extra+=(--wav "$TAHOE_AUDIO_WAV" --stats)
 	[ -n "${TAHOE_AUDIO_BACKEND:-}" ] && extra+=(--backend "$TAHOE_AUDIO_BACKEND")
-	python3 "$TOOLS/tahoe_audio_srv.py" "$TAHOE_AUDIO_SOCK" "${extra[@]}" < /dev/null >> "$LOG.audio" 2>&1 & AUDIO_SRV=$!
+	"$srv" "$TAHOE_AUDIO_SOCK" "${extra[@]}" < /dev/null >> "$LOG.audio" 2>&1 & AUDIO_SRV=$!
 }
 # Elegir cómo aislar el espacio de PID/montaje: en Linux normal se usa userns + --mount-proc;
 # en contenedores con `/proc` enmascarado (p. ej. Colab) `--mount-proc` da EPERM pero
