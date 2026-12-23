@@ -30,7 +30,7 @@ use crate::runtime::{
     buscar_seccion_all_image_info, codificar_rusage_info, emulate_sidt_decodificar,
     es_lib_cpu_sidt, es_subcache_nombre,
     guest_strip_root, parsear_macho_hdr64, parsear_proc_status,
-    patch_cpu_sidt_match, patch_skylight_capture_uaf_match, put_bsdinfo, put_bsdshortinfo,
+    patch_ca_restricted_host_match, patch_cpu_sidt_match, patch_skylight_capture_uaf_match, put_bsdinfo, put_bsdshortinfo,
     resolve_skip, round_up, watch_path_args,
     ProcInfoSnap, SlideInfo2, PAGE, REG_EFL, REG_R10, REG_R8, REG_R9, REG_RAX, REG_RBP, REG_RDI,
     REG_RDX, REG_RIP, REG_RSI, REG_RSP,
@@ -4631,6 +4631,61 @@ fn patch_skylight_capture_uaf() {
     }
 }
 
+/// Diagnóstico: con `TAHOE_CA_HOST_LIBRE`, quita en WindowServer la comprobación de pid de los
+/// contextos remotos restringidos (ver `patch_ca_restricted_host_match`).
+fn patch_ca_restricted_host() {
+    // SAFETY: recorre la tabla de imágenes de la caché mapeada en `CACHE_BASE` y parchea un
+    // salto dentro de `__TEXT` de QuartzCore en la copia privada de este proceso.
+    unsafe {
+        let io = ((CACHE_BASE + 0x1c0) as usize as *const u32).read();
+        let ic = ((CACHE_BASE + 0x1c4) as usize as *const u32).read();
+        for i in 0..ic.min(10_000) {
+            let entry = CACHE_BASE + u64::from(io) + u64::from(i) * 32;
+            let mh = (entry as usize as *const u64).read();
+            let path_off = ((entry + 24) as usize as *const u32).read();
+            let path_ptr = (CACHE_BASE + u64::from(path_off)) as usize as *const c_char;
+            if !cstr_bytes(path_ptr).ends_with(b"/QuartzCore.framework/Versions/A/QuartzCore") {
+                continue;
+            }
+            if (mh as usize as *const u32).read() != 0xfeed_facf {
+                break;
+            }
+            let ncmds = ((mh + 16) as usize as *const u32).read();
+            let mut lc = mh + 32;
+            for _ in 0..ncmds {
+                let cmd = (lc as usize as *const u32).read();
+                let cmdsize = ((lc + 4) as usize as *const u32).read();
+                if cmd == LC_SEGMENT_64 {
+                    let sg = (lc as usize as *const Seg64).read_unaligned();
+                    if cstr_slice_to_bytes(&sg.segname) == b"__TEXT" {
+                        let a = sg.vmaddr as usize as *mut u8;
+                        let n = sg.vmsize as usize;
+                        let mut off = 0usize;
+                        while off + 23 <= n {
+                            if *a.add(off) == 0x0f && *a.add(off + 1) == 0x44 && *a.add(off + 2) == 0xc1 {
+                                let win = core::slice::from_raw_parts(a.add(off), 23);
+                                if let Some(repl) = patch_ca_restricted_host_match(win) {
+                                    let va = sg.vmaddr + off as u64 + 6;
+                                    let pg = va & !(PAGE - 1);
+                                    if mprotect(pg as usize as *mut c_void, (PAGE * 2) as usize, PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+                                        ptr::copy_nonoverlapping(repl.as_ptr(), a.add(off + 6), repl.len());
+                                        mprotect(pg as usize as *mut c_void, (PAGE * 2) as usize, PROT_READ | PROT_EXEC);
+                                        logf_(c"    QuartzCore: diagnóstico, sin comprobación de pid de contexto restringido (0x%lx)\n".as_ptr(), va);
+                                    }
+                                    return;
+                                }
+                            }
+                            off += 1;
+                        }
+                    }
+                }
+                lc += u64::from(cmdsize);
+            }
+            break;
+        }
+    }
+}
+
 // =========================================================================
 // Salto a `dyld` y `main` (solo en el binario final, no en `cargo test`)
 // =========================================================================
@@ -4779,6 +4834,9 @@ pub unsafe extern "C" fn main(
         patch_cpu_number();
         if cstr_bytes(exe).ends_with(b"/WindowServer") {
             patch_skylight_capture_uaf();
+            if !getenv(c"TAHOE_CA_HOST_LIBRE".as_ptr()).is_null() {
+                patch_ca_restricted_host();
+            }
         }
         fase(&mut nft);
         logf_(c"tahoe-run: caché mapeada en 0x%lx\n".as_ptr(), CACHE_BASE);

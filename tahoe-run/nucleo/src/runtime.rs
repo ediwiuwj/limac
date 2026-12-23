@@ -315,6 +315,32 @@ pub fn patch_skylight_capture_uaf_match(win: &[u8]) -> Option<[u8; 36]> {
     Some(out)
 }
 
+/// Diagnóstico (solo con `TAHOE_CA_HOST_LIBRE`): en `CA::Render::Updater::prepare_layer0`,
+/// WindowServer compara el pid autorizado de un contexto remoto con el pid del cliente que lo
+/// aloja y, si no coinciden, deja la capa vacía:
+/// ```text
+///   cmove eax, ecx          ; 0f 44 c1
+///   cmp   r15d, eax         ; 41 39 c7
+///   je    permitido         ; 0f 84 r
+///   test  byte [r12+0x280], 0x40
+///   jne   permitido
+/// ```
+/// Cambia el `je` por `nop; jmp` al mismo destino para comprobar si esa regla vacía los paneles.
+pub fn patch_ca_restricted_host_match(win: &[u8]) -> Option<[u8; 6]> {
+    if win.len() < 23
+        || &win[0..8] != b"\x0f\x44\xc1\x41\x39\xc7\x0f\x84"
+        || &win[12..21] != b"\x41\xf6\x84\x24\x80\x02\x00\x00\x40"
+        || &win[21..23] != b"\x0f\x85"
+    {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    out[0] = 0x90;
+    out[1] = 0xe9;
+    out[2..6].copy_from_slice(&win[8..12]);
+    Some(out)
+}
+
 /// Elimina el prefijo `/.resolve/<dígitos>` de macOS 15+ si está presente y devuelve el
 /// desplazamiento en bytes donde empieza la ruta real.
 pub fn resolve_skip(path: &[u8]) -> usize {
@@ -838,6 +864,16 @@ mod tests {
             guest_strip_root(b"/mnt/root2/bin/ls", Some(b"/mnt/root")),
             b"/mnt/root2/bin/ls"
         );
+    }
+
+    #[test]
+    fn patch_ca_restricted_host_conserva_destino() {
+        let mut w = vec![0x0f, 0x44, 0xc1, 0x41, 0x39, 0xc7, 0x0f, 0x84, 0x14, 0x02, 0x00, 0x00];
+        w.extend_from_slice(&[0x41, 0xf6, 0x84, 0x24, 0x80, 0x02, 0x00, 0x00, 0x40, 0x0f, 0x85]);
+        let r = patch_ca_restricted_host_match(&w).expect("debe coincidir");
+        assert_eq!(r, [0x90, 0xe9, 0x14, 0x02, 0x00, 0x00]);
+        w[5] = 0xc6;
+        assert!(patch_ca_restricted_host_match(&w).is_none());
     }
 
     #[test]
