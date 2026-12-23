@@ -5461,8 +5461,8 @@ unsafe extern "C" fn bsd_workq_kernreturn(c: *mut Ctx) -> c_long {
 // `getiopolicy_np` lee `iop_policy` de la estructura que rellena el núcleo; si la
 // llamada no la toca queda basura de la pila (NSFileCoordinator abortaba porque
 // la política de materializar archivos «dataless» por hilo no valía OFF).
-const IOPOL_CMD_GET: i32 = 0;
-const IOPOL_CMD_SET: i32 = 1;
+const IOPOL_CMD_GET: i32 = 1;
+const IOPOL_CMD_SET: i32 = 2;
 const IOPOL_SCOPE_PROCESS: i32 = 0;
 const IOPOL_SCOPE_THREAD: i32 = 1;
 const IOPOL_SCOPE_DARWIN_BG: i32 = 2;
