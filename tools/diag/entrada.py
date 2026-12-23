@@ -2,7 +2,7 @@
 # entrada.py <orden>...: manda teclado y ratón al macOS que corre (el mismo socket que usa tahoe-view, ver
 # tools/tahoe-view/src/entrada.rs). Para probar sin la ventana. Órdenes:
 #   tecla <uso hex>      pulsa y suelta esa tecla (uso HID de la página 7: 0x28 Intro, 0x2c espacio, 0x04 «a»...)
-#   texto <letras>       letras a-z, cifras y espacios (distribución estadounidense, sin mayúsculas)
+#   texto <letras>       letras, cifras, espacios y signos de un teclado estadounidense (con mayúsculas)
 #   mueve <x> <y>        el puntero a ese píxel de la pantalla de macOS
 #   clic <x> <y>         mueve y hace clic con el botón izquierdo
 #   rueda <dy>           líneas de rueda (positivo hacia arriba)
@@ -31,10 +31,19 @@ def ruta():
 S = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); R = ruta()
 def manda(t, a, b, c): S.sendto(struct.pack("<Iiii", t, a, b, c), R)
 def tecla(u): manda(1, 7, u, 1); time.sleep(0.03); manda(1, 7, u, 0); time.sleep(0.03)
+SIMBOLOS = {"0": 0x27, " ": 0x2c, "\n": 0x28, "\t": 0x2b, "-": 0x2d, "=": 0x2e, "[": 0x2f, "]": 0x30, "\\": 0x31,
+            ";": 0x33, "'": 0x34, "`": 0x35, ",": 0x36, ".": 0x37, "/": 0x38}
+CON_MAYUS = dict(zip('!@#$%^&*()_+{}|:"~<>?', [0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e,
+                                               0x2f, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38]))
 def uso(ch):
-    if "a" <= ch <= "z": return 4 + ord(ch) - ord("a")
-    if "1" <= ch <= "9": return 0x1e + ord(ch) - ord("1")
-    return {"0": 0x27, " ": 0x2c, "\n": 0x28}.get(ch)
+    """Uso HID de la tecla y si va con mayúsculas (distribución estadounidense)."""
+    if "a" <= ch <= "z": return 4 + ord(ch) - ord("a"), False
+    if "A" <= ch <= "Z": return 4 + ord(ch) - ord("A"), True
+    if "1" <= ch <= "9": return 0x1e + ord(ch) - ord("1"), False
+    if ch in CON_MAYUS: return CON_MAYUS[ch], True
+    return SIMBOLOS.get(ch), False
+def con_mayus(u):
+    manda(1, 7, 0xE1, 1); time.sleep(0.03); tecla(u); manda(1, 7, 0xE1, 0); time.sleep(0.03)
 
 a = sys.argv[1:]
 while a:
@@ -42,9 +51,9 @@ while a:
     if o == "tecla": tecla(int(a.pop(0), 16))
     elif o == "texto":
         for ch in a.pop(0):
-            u = uso(ch)
+            u, mayus = uso(ch)
             if u is None: sys.exit(f"entrada.py: «{ch}» no está en la tabla")
-            tecla(u)
+            con_mayus(u) if mayus else tecla(u)
     elif o == "mueve": x, y = int(a.pop(0)), int(a.pop(0)); manda(2, x, y, 0)
     elif o == "clic": x, y = int(a.pop(0)), int(a.pop(0)); manda(2, x, y, 0); time.sleep(0.05); manda(2, x, y, 1); time.sleep(0.08); manda(2, x, y, 0)
     elif o == "rueda": manda(3, 0, int(a.pop(0)), 0)
