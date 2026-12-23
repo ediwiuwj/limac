@@ -35,3 +35,18 @@ lista de tarjetas **una vez** si `device_type` es `display`, `display-subsystem`
 - La preferencia de Aspecto (oscuro/íconos) no se conserva tras reiniciar.
 - `gpu-host` con lavapipe (faltan cabeceras de Vulkan/SDL3 sin sudo), DNS del invitado, Brave, transparencias y
   fondo aéreo.
+
+## Más tarde (Cursor, 22:20Z y 23:11Z)
+
+| Commit | Cambio | Resultado en el arranque |
+|---|---|---|
+| abde7b4 | `__pthread_chdir` / `__pthread_fchdir` (BSD 348/349): cada hilo que las usa recibe su propio directorio con `unshare(CLONE_FS)`; `fd = -1` vuelve al del proceso (`/proc/self/cwd`). | Antes faltaban más de 150 veces; ahora 0. |
+| 15e7954 | Servicio `AppleMobileFileIntegrity` con selector 3 aceptado. | `CVMS_ERROR_CODESIGN_ERROR`: de 84 a 0. |
+
+Por qué fallaba CVMS: `CVMServer` compila los kernels de Core Image para la CPU (un bundle Mach-O firmado ad hoc
+en `/private/var/db/CVMS/cvmsCodeSignObj*`), saca su cdhash con `SecCodeCopySigningInformation` y pide a AMFI
+que confíe en él (`IOServiceMatching("AppleMobileFileIntegrity")`, `IOConnectCallMethod` selector 3 con el
+cdhash como estructura) antes de `SecCodeMapMemory`. Sin el servicio devolvía error y el cliente abortaba.
+
+La barra lateral de Ajustes sigue sin el símbolo: Core Image no era la causa. Siri y Spotlight (imágenes) sí salen.
+Quedan sin gancho los selectores 9 y 0xd de AMFI y `fcntl` 84 (612 veces).
