@@ -791,6 +791,48 @@ fn prot_of(addr: u64) -> c_int {
     }
 }
 
+const SYS_MEMFD_CREATE: c_long = 319;
+const MFD_CLOEXEC: c_long = 1;
+
+/// Sustituye `[s0, s0+len)` (mapeo privado del propio proceso) por un mapeo
+/// `MAP_SHARED` de un `memfd` con el mismo contenido y la misma protección, para que
+/// `mremap(.., 0, ..)` pueda crear alias que compartan páginas como en XNU.
+fn compartir_rango_privado(s0: u64, len: u64, prot: c_int) -> bool {
+    // SAFETY: nombre literal terminado en NUL; `memfd_create` no toca memoria invitada.
+    let fd = unsafe { syscall(SYS_MEMFD_CREATE, c"tahoe-remap".as_ptr() as c_long, MFD_CLOEXEC) } as c_int;
+    if fd < 0 {
+        return false;
+    }
+    let mut ok = unsafe { ftruncate(fd, len as i64) == 0 };
+    if ok {
+        // SAFETY: `s0` está mapeado (lo comprobó `prot_of`); se vuelve legible solo para copiarlo.
+        unsafe {
+            if (prot & PROT_READ) == 0 {
+                mprotect(s0 as usize as *mut c_void, len as usize, prot | PROT_READ);
+            }
+            let mut hecho = 0u64;
+            while hecho < len {
+                let n = pwrite(fd, (s0 + hecho) as usize as *const c_void, (len - hecho) as usize, hecho as i64);
+                if n <= 0 {
+                    ok = false;
+                    break;
+                }
+                hecho += n as u64;
+            }
+            if ok {
+                let m = mmap(s0 as usize as *mut u8, len as usize, prot, MAP_SHARED | MAP_FIXED, fd, 0);
+                ok = m != MAP_FAILED;
+            }
+            if !ok && (prot & PROT_READ) == 0 {
+                mprotect(s0 as usize as *mut c_void, len as usize, prot);
+            }
+        }
+    }
+    // SAFETY: cierra el descriptor; el mapeo mantiene vivo el `memfd`.
+    unsafe { close(fd) };
+    ok
+}
+
 fn mig_mach_vm_remap(req: &MachHdr, m: &[u8], r: &mut [u8], is_new: bool) -> usize {
     let min_len = if is_new { 100 } else { 92 };
     if (req.size as usize) < min_len || m.len() < min_len {
@@ -840,14 +882,22 @@ fn mig_mach_vm_remap(req: &MachHdr, m: &[u8], r: &mut [u8], is_new: bool) -> usi
     let want = if (flags & 1) != 0 { 0 } else { addr & !(PAGE - 1) };
     let mut p = MAP_FAILED;
     if !remote_src && copy == 0 {
-        // SAFETY: `mremap` con tamaño origen 0 intenta compartir páginas sobre mapeos compartidos.
-        let res = if want != 0 {
-            unsafe { syscall(SYS_MREMAP, s0 as c_long, 0 as c_long, len as c_long, MREMAP_MAYMOVE | MREMAP_FIXED, want as c_long) }
-        } else {
-            unsafe { syscall(SYS_MREMAP, s0 as c_long, 0 as c_long, len as c_long, MREMAP_MAYMOVE) }
+        // XNU con `copy == FALSE` deja las dos direcciones sobre las mismas páginas
+        // (AttributeGraph agranda su tabla así y sigue usando punteros a la región vieja).
+        // `mremap` con tamaño origen 0 solo comparte mapeos `MAP_SHARED`: si el origen es
+        // privado, se pasa antes a un respaldo `memfd` compartido y se reintenta.
+        let alias = || {
+            // SAFETY: `mremap` con tamaño origen 0 no copia; crea un alias del mapeo compartido.
+            let res = if want != 0 {
+                unsafe { syscall(SYS_MREMAP, s0 as c_long, 0 as c_long, len as c_long, MREMAP_MAYMOVE | MREMAP_FIXED, want as c_long) }
+            } else {
+                unsafe { syscall(SYS_MREMAP, s0 as c_long, 0 as c_long, len as c_long, MREMAP_MAYMOVE) }
+            };
+            if res != -1 && (res as usize as *mut u8) != MAP_FAILED && res >= 0 { res as usize as *mut u8 } else { MAP_FAILED }
         };
-        if res != -1 && (res as usize as *mut u8) != MAP_FAILED && res >= 0 {
-            p = res as usize as *mut u8;
+        p = alias();
+        if p == MAP_FAILED && compartir_rango_privado(s0, len, prot) {
+            p = alias();
         }
     }
     if p == MAP_FAILED {
@@ -3495,5 +3545,37 @@ pub extern "C" fn emu_mach_init() {
         reg_mach(47, mach_msg2);
         reg_mach(59, t_swtch_pri);
         reg_mach(100, t_iokit_user_client_trap);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_remap {
+    use super::*;
+
+    #[test]
+    fn remap_sin_copia_comparte_paginas_de_un_mapeo_privado() {
+        let len = 2 * PAGE;
+        // SAFETY: mapeo anónimo privado propio de la prueba.
+        let a = unsafe { mmap(ptr::null_mut(), len as usize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(a, MAP_FAILED);
+        // SAFETY: `a` tiene `len` bytes escribibles.
+        unsafe { a.add(PAGE as usize).write(0x5a) };
+        let s0 = a as usize as u64;
+        assert!(compartir_rango_privado(s0, len, PROT_READ | PROT_WRITE));
+        // SAFETY: el contenido se conserva tras pasar a `MAP_SHARED`.
+        assert_eq!(unsafe { a.add(PAGE as usize).read() }, 0x5a);
+        // SAFETY: alias sin copia del mapeo ya compartido.
+        let b = unsafe { syscall(SYS_MREMAP, s0 as c_long, 0 as c_long, len as c_long, MREMAP_MAYMOVE) };
+        assert!(b > 0);
+        let b = b as usize as *mut u8;
+        // SAFETY: ambos rangos son legibles y escribibles; deben ver las mismas páginas.
+        unsafe {
+            b.write(0x11);
+            assert_eq!(a.read(), 0x11);
+            a.add(PAGE as usize + 1).write(0x22);
+            assert_eq!(b.add(PAGE as usize + 1).read(), 0x22);
+            munmap(a.cast(), len as usize);
+            munmap(b.cast(), len as usize);
+        }
     }
 }
