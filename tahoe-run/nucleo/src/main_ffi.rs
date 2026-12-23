@@ -30,7 +30,7 @@ use crate::runtime::{
     buscar_seccion_all_image_info, codificar_rusage_info, emulate_sidt_decodificar,
     es_lib_cpu_sidt, es_subcache_nombre,
     guest_strip_root, parsear_macho_hdr64, parsear_proc_status,
-    patch_ca_restricted_host_match, patch_cpu_sidt_match, patch_skylight_capture_uaf_match, put_bsdinfo, put_bsdshortinfo,
+    patch_ca_espia_stub, patch_ca_restricted_host_match, patch_cpu_sidt_match, patch_skylight_capture_uaf_match, put_bsdinfo, put_bsdshortinfo,
     resolve_skip, round_up, watch_path_args,
     ProcInfoSnap, SlideInfo2, PAGE, REG_EFL, REG_R10, REG_R8, REG_R9, REG_RAX, REG_RBP, REG_RDI,
     REG_RDX, REG_RIP, REG_RSI, REG_RSP,
@@ -4633,7 +4633,44 @@ fn patch_skylight_capture_uaf() {
 
 /// Diagnóstico: con `TAHOE_CA_HOST_LIBRE`, quita en WindowServer la comprobación de pid de los
 /// contextos remotos restringidos (ver `patch_ca_restricted_host_match`).
-fn patch_ca_restricted_host() {
+/// Prepara el modo espía: página compartida `/dev/shm/tahoe-ca-espia` para el anillo de pares de pid y
+/// una página ejecutable a menos de 2 GiB del sitio con el trozo de `patch_ca_espia_stub`. Devuelve la
+/// dirección del trozo.
+fn ca_espia_preparar(sitio: u64, je_destino: u64) -> Option<u64> {
+    const MAP_SHARED: c_int = 0x01;
+    // SAFETY: llamadas al sistema del anfitrión sobre un archivo y mapeos nuevos de este proceso.
+    unsafe {
+        let fd = open(c"/dev/shm/tahoe-ca-espia".as_ptr(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0o666);
+        if fd < 0 || ftruncate(fd, PAGE as i64) != 0 {
+            return None;
+        }
+        let shm = mmap(ptr::null_mut(), PAGE as usize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if shm == MAP_FAILED {
+            return None;
+        }
+        for pista in [0x7ff7_f000_0000u64, 0x7ff7_e000_0000, 0x7ff8_6000_0000, 0x7ff8_7000_0000, 0x7ff7_d000_0000] {
+            let m = mmap(pista as usize as *mut u8, PAGE as usize, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if m == MAP_FAILED {
+                continue;
+            }
+            let stub = m as usize as u64;
+            if let Some(b) = patch_ca_espia_stub(stub, shm as usize as u64, je_destino, sitio + 6) {
+                let d = stub.wrapping_sub(sitio + 5) as i64;
+                if i32::try_from(d).is_ok() {
+                    ptr::copy_nonoverlapping(b.as_ptr(), m, b.len());
+                    mprotect(m.cast(), PAGE as usize, PROT_READ | PROT_EXEC);
+                    return Some(stub);
+                }
+            }
+            munmap(m.cast(), PAGE as usize);
+        }
+        None
+    }
+}
+
+fn patch_ca_restricted_host(espia: bool) {
     // SAFETY: recorre la tabla de imágenes de la caché mapeada en `CACHE_BASE` y parchea un
     // salto dentro de `__TEXT` de QuartzCore en la copia privada de este proceso.
     unsafe {
@@ -4664,13 +4701,32 @@ fn patch_ca_restricted_host() {
                         while off + 23 <= n {
                             if *a.add(off) == 0x0f && *a.add(off + 1) == 0x44 && *a.add(off + 2) == 0xc1 {
                                 let win = core::slice::from_raw_parts(a.add(off), 23);
-                                if let Some(repl) = patch_ca_restricted_host_match(win) {
+                                if let Some(mut repl) = patch_ca_restricted_host_match(win) {
                                     let va = sg.vmaddr + off as u64 + 6;
+                                    if espia {
+                                        let rel = i32::from_le_bytes([win[8], win[9], win[10], win[11]]);
+                                        let destino = (va + 6).wrapping_add(rel as i64 as u64);
+                                        match ca_espia_preparar(va, destino) {
+                                            Some(stub) => {
+                                                let d = (stub.wrapping_sub(va + 5) as i64) as i32;
+                                                repl = [0xe9, 0, 0, 0, 0, 0x90];
+                                                repl[1..5].copy_from_slice(&d.to_le_bytes());
+                                            }
+                                            None => {
+                                                logf_(c"    QuartzCore: espía de pid restringido sin sitio para el trozo\n".as_ptr());
+                                                return;
+                                            }
+                                        }
+                                    }
                                     let pg = va & !(PAGE - 1);
                                     if mprotect(pg as usize as *mut c_void, (PAGE * 2) as usize, PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
                                         ptr::copy_nonoverlapping(repl.as_ptr(), a.add(off + 6), repl.len());
                                         mprotect(pg as usize as *mut c_void, (PAGE * 2) as usize, PROT_READ | PROT_EXEC);
-                                        logf_(c"    QuartzCore: diagnóstico, sin comprobación de pid de contexto restringido (0x%lx)\n".as_ptr(), va);
+                                        if espia {
+                                            logf_(c"    QuartzCore: espía de pid restringido en 0x%lx (anillo en /dev/shm/tahoe-ca-espia)\n".as_ptr(), va);
+                                        } else {
+                                            logf_(c"    QuartzCore: diagnóstico, sin comprobación de pid de contexto restringido (0x%lx)\n".as_ptr(), va);
+                                        }
                                     }
                                     return;
                                 }
@@ -4834,8 +4890,9 @@ pub unsafe extern "C" fn main(
         patch_cpu_number();
         if cstr_bytes(exe).ends_with(b"/WindowServer") {
             patch_skylight_capture_uaf();
-            if !getenv(c"TAHOE_CA_HOST_LIBRE".as_ptr()).is_null() {
-                patch_ca_restricted_host();
+            let v = getenv(c"TAHOE_CA_HOST_LIBRE".as_ptr());
+            if !v.is_null() {
+                patch_ca_restricted_host(cstr_bytes(v) == b"espia");
             }
         }
         fase(&mut nft);

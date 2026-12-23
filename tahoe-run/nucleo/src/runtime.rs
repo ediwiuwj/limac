@@ -326,6 +326,40 @@ pub fn patch_skylight_capture_uaf_match(win: &[u8]) -> Option<[u8; 36]> {
 ///   jne   permitido
 /// ```
 /// Cambia el `je` por `nop; jmp` al mismo destino para comprobar si esa regla vacía los paneles.
+/// Código del modo espía de la comprobación de pid restringido de QuartzCore (`TAHOE_CA_HOST_LIBRE=espia`).
+///
+/// En el sitio de `cmp r15d, eax; je` se pone un `jmp` a este trozo, que guarda el par (pid restringido del
+/// contexto remoto `r15d`, pid del cliente anfitrión `eax`) en un anillo de 64 entradas de la página `shm`
+/// (contador en `shm[0]`, pares desde `shm+8`), sin tocar la zona roja ni las banderas, y luego hace el
+/// mismo `je` original y vuelve detrás del sitio. Así se ven los dos pid sin cambiar lo que hace QuartzCore.
+pub fn patch_ca_espia_stub(stub_va: u64, shm: u64, je_destino: u64, vuelta: u64) -> Option<[u8; 56]> {
+    let mut b = [0u8; 56];
+    let pre: [u8; 9] = [0x48, 0x8d, 0x64, 0x24, 0x80, 0x9c, 0x52, 0x51, 0x48]; // lea rsp,[rsp-0x80]; pushfq; push rdx; push rcx; REX.W
+    b[..9].copy_from_slice(&pre);
+    b[9] = 0xba; // movabs rdx, shm
+    b[10..18].copy_from_slice(&shm.to_le_bytes());
+    let cuerpo: [u8; 16] = [
+        0x8b, 0x0a, // mov ecx, [rdx]
+        0xff, 0x02, // inc dword [rdx]
+        0x83, 0xe1, 0x3f, // and ecx, 63
+        0x44, 0x89, 0x7c, 0xca, 0x08, // mov [rdx+rcx*8+8], r15d
+        0x89, 0x44, 0xca, 0x0c, // mov [rdx+rcx*8+12], eax
+    ];
+    b[18..34].copy_from_slice(&cuerpo);
+    let post: [u8; 11] = [0x59, 0x5a, 0x9d, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00]; // pop rcx; pop rdx; popfq; lea rsp,[rsp+0x80]
+    b[34..45].copy_from_slice(&post);
+    let rel = |desde: u64, a: u64| -> Option<[u8; 4]> {
+        let d = a.wrapping_sub(desde) as i64;
+        i32::try_from(d).ok().map(i32::to_le_bytes)
+    };
+    b[45] = 0x0f;
+    b[46] = 0x84;
+    b[47..51].copy_from_slice(&rel(stub_va + 51, je_destino)?);
+    b[51] = 0xe9;
+    b[52..56].copy_from_slice(&rel(stub_va + 56, vuelta)?);
+    Some(b)
+}
+
 pub fn patch_ca_restricted_host_match(win: &[u8]) -> Option<[u8; 6]> {
     if win.len() < 23
         || &win[0..8] != b"\x0f\x44\xc1\x41\x39\xc7\x0f\x84"
@@ -864,6 +898,17 @@ mod tests {
             guest_strip_root(b"/mnt/root2/bin/ls", Some(b"/mnt/root")),
             b"/mnt/root2/bin/ls"
         );
+    }
+
+    #[test]
+    fn patch_ca_espia_stub_saltos() {
+        let stub = 0x7ff7_f000_0000u64;
+        let b = patch_ca_espia_stub(stub, 0x1122_3344_5566_7788, 0x7ff8_0d24_8f19, 0x7ff8_0d24_8d05).expect("alcance");
+        assert_eq!(&b[10..18], &0x1122_3344_5566_7788u64.to_le_bytes());
+        let je = stub + 51 + i64::from(i32::from_le_bytes(b[47..51].try_into().unwrap())) as u64;
+        let jmp = stub + 56 + i64::from(i32::from_le_bytes(b[52..56].try_into().unwrap())) as u64;
+        assert_eq!((je, jmp), (0x7ff8_0d24_8f19, 0x7ff8_0d24_8d05));
+        assert!(patch_ca_espia_stub(0x1000, 0, 0x7ff8_0000_0000, 0).is_none());
     }
 
     #[test]
