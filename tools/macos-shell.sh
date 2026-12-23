@@ -177,9 +177,17 @@ fi
 
 # PID (en Linux) del launchd de tahoe-run: el proceso tahoe-run que es PID 1 en su espacio de PID.
 find_launchd() {
-	local p
+	local p c
 	for p in $(pgrep -x tahoe-run); do
-		[ "$(awk '/^NSpid/{print $NF}' /proc/$p/status 2>/dev/null)" = 1 ] && tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q '/sbin/launchd' && { echo "$p"; return; }
+		[ "$(awk '/^NSpid/{print $NF}' /proc/$p/status 2>/dev/null)" = 1 ] || continue
+		c=$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)
+		# Si el hilo principal de launchd ya terminó, su cmdline queda vacía (pasa tras iniciar sesión en el
+		# escritorio): entonces basta con que sus hilos tengan mapeada la región de puertos.
+		if [ -n "$c" ]; then
+			case "$c" in *"/sbin/launchd"*) echo "$p"; return ;; esac
+		elif [ -n "$(find_region "$p")" ]; then
+			echo "$p"; return
+		fi
 	done
 }
 # Región de puertos que usa ese launchd (la tiene mapeada). Se mira en sus hilos: el principal de launchd termina y
