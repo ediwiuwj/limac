@@ -337,6 +337,8 @@ fn hexdump(b: &[u8]) {
 
 // ------------------------------------------------------------------ búferes TLS por hilo para mach_msg2
 
+/// Avisos en el registro de la traducción de `mach_task_self()` (los primeros).
+static TAREA_PROPIA_AVISOS: AtomicU32 = AtomicU32::new(0);
 static MACH_TLS_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
 static MACH_TLS_INIT: Cerrojo<bool> = Cerrojo::nuevo(false);
 
@@ -2583,11 +2585,25 @@ unsafe extern "C" fn mach_msg2(c: *mut Ctx) -> c_long {
         // `mach_task_self()` (0x103) dentro de un descriptor significaría la tarea del receptor: se cambia por el
         // puerto de tarea global del emisor (p. ej. el cliente de CoreAnimation que registra su tarea en WindowServer).
         let tam = (ssize as usize).min(req.len());
-        if mensaje::lleva_tarea_propia(&req[..tam]) {
+        // Solo hacia otro proceso: dentro del mismo, 0x103 ya es la tarea correcta (y el código compara con `mach_task_self()`).
+        if mensaje::lleva_tarea_propia(&req[..tam]) && unsafe { port_rpid(h.remote) } != pid_actual() {
             // SAFETY: crea o reutiliza el objeto `KO_TASK` del proceso actual.
             let t = unsafe { kobj_make(KO_TASK, pid_actual()) };
             if t != 0 {
-                mensaje::traducir_tarea_propia(&mut req[..tam], t);
+                let n = mensaje::traducir_tarea_propia(&mut req[..tam], t);
+                if TAREA_PROPIA_AVISOS.fetch_add(1, Ordering::Relaxed) < 40 {
+                    // SAFETY: formato literal.
+                    unsafe {
+                        logf_(
+                            c"    tarea propia: pid %d -> destino 0x%x id=%d: %u descriptor(es) 0x103 -> 0x%x\n".as_ptr(),
+                            pid_actual(),
+                            h.remote,
+                            h.id,
+                            n as u32,
+                            t,
+                        );
+                    }
+                }
             }
         }
         let to = if (options & 0x10) != 0 {
