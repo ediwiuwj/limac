@@ -12,7 +12,7 @@ use super::cred::{
     AUDITINFO_LEN, AccionIdentitySvc, EstadoCred, NGROUPS_MAX, SES_N,
 };
 use super::runtime_ffi::{
-    Cerrojo, Ctx, D_EFAULT, D_EINTR, D_EINVAL, D_ENOMEM, D_EPERM, KO_AUDIT_SESSION,
+    Cerrojo, Ctx, D_EFAULT, D_EINTR, D_EINVAL, D_ENOMEM, D_EPERM, D_ESRCH, KO_AUDIT_SESSION,
     escribir_invitado, escribir_u32, escribir_u64, getpid, kobj_lookup, kobj_make, leer_i32,
     leer_invitado, leer_u32, leer_u64, reg_bsd,
 };
@@ -213,22 +213,104 @@ pub unsafe extern "C" fn cred_env(out: *mut c_char, cap: usize) {
     let _ = snapshot.formatear_env(ses.as_ref(), dst);
 }
 
+// ---- Identidad por hilo (`settid`/`gettid`, lo que usa `pthread_setugid_np`) ----
+//
+// En XNU un hilo puede asumir otro usuario y grupo sin cambiar los del proceso (Spotlight, `mds`, lo hace
+// para atender a cada cliente con sus permisos). Se guarda en un bloque `.tbss` propio de cada hilo
+// del anfitrión: empieza a cero (sin identidad propia) en cada hilo nuevo.
+
+/// `KAUTH_UID_NONE` / `KAUTH_GID_NONE` de XNU: `((uid_t)-1) - 100`; con él se vuelve a la del proceso.
+const KAUTH_UID_NONE: u32 = 0xFFFF_FF9B;
+
+#[repr(C)]
+struct CredHilo {
+    activo: u32,
+    uid: u32,
+    gid: u32,
+}
+
+core::arch::global_asm!(
+    r#"
+.section .tbss,"awT",@nobits
+.balign 4
+tahoe_cred_tls_block:
+    .zero 12
+.size tahoe_cred_tls_block, 12
+
+.text
+.globl tahoe_cred_tls
+.type tahoe_cred_tls,@function
+tahoe_cred_tls:
+    movq %fs:0, %rax
+    leaq tahoe_cred_tls_block@tpoff(%rax), %rax
+    ret
+.size tahoe_cred_tls, .-tahoe_cred_tls
+"#,
+    options(att_syntax)
+);
+
+extern "C" {
+    fn tahoe_cred_tls() -> *mut CredHilo;
+}
+
+/// Identidad propia del hilo actual (uid, gid), si asumió una con `settid`.
+fn cred_hilo() -> Option<(u32, u32)> {
+    // SAFETY: `tahoe_cred_tls` devuelve la dirección del bloque TLS de este hilo, siempre válida y
+    // alineada; sólo lo toca el propio hilo.
+    let h = unsafe { &*tahoe_cred_tls() };
+    (h.activo != 0).then_some((h.uid, h.gid))
+}
+
+/// `settid(uid, gid)` (BSD 285): el hilo asume `uid`/`gid`, o vuelve a la identidad del proceso con
+/// `KAUTH_UID_NONE`. Como en XNU, hace falta que el proceso sea root, y para volver hay que haber asumido antes.
+unsafe extern "C" fn b_settid(c: *mut Ctx) -> c_long {
+    // SAFETY: `c` proviene del despachador de syscalls.
+    let (u, g) = unsafe { ((*c).a[0] as u32, (*c).a[1] as u32) };
+    if CRED.bloquear().euid != 0 {
+        return -D_EPERM;
+    }
+    // SAFETY: ver `cred_hilo`.
+    let h = unsafe { &mut *tahoe_cred_tls() };
+    if u == KAUTH_UID_NONE {
+        if h.activo == 0 {
+            return -D_EPERM;
+        }
+        h.activo = 0;
+        return 0;
+    }
+    (h.activo, h.uid, h.gid) = (1, u, g);
+    0
+}
+
+/// `gettid(&uid, &gid)` (BSD 286): la identidad propia del hilo, o `ESRCH` si no asumió ninguna.
+unsafe extern "C" fn b_gettid(c: *mut Ctx) -> c_long {
+    // SAFETY: `c` proviene del despachador de syscalls.
+    let (pu, pg) = unsafe { ((*c).a[0], (*c).a[1]) };
+    let Some((u, g)) = cred_hilo() else {
+        return -D_ESRCH;
+    };
+    match escribir_u32(pu, u).and_then(|()| escribir_u32(pg, g)) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 // ---- Manejadores de syscalls BSD ----
 
 unsafe extern "C" fn b_getuid(_c: *mut Ctx) -> c_long {
-    c_long::from(CRED.bloquear().ruid)
+    c_long::from(cred_hilo().map_or_else(|| CRED.bloquear().ruid, |(u, _)| u))
 }
 
 unsafe extern "C" fn b_geteuid(_c: *mut Ctx) -> c_long {
-    c_long::from(CRED.bloquear().euid)
+    c_long::from(cred_hilo().map_or_else(|| CRED.bloquear().euid, |(u, _)| u))
 }
 
 unsafe extern "C" fn b_getgid(_c: *mut Ctx) -> c_long {
-    c_long::from(CRED.bloquear().rgid)
+    c_long::from(cred_hilo().map_or_else(|| CRED.bloquear().rgid, |(_, g)| g))
 }
 
 unsafe extern "C" fn b_getegid(_c: *mut Ctx) -> c_long {
-    c_long::from(CRED.bloquear().egid)
+    c_long::from(cred_hilo().map_or_else(|| CRED.bloquear().egid, |(_, g)| g))
 }
 
 unsafe extern "C" fn b_setuid(c: *mut Ctx) -> c_long {
@@ -533,6 +615,8 @@ pub extern "C" fn emu_cred_init() {
         reg_bsd(79, b_getgroups);
         reg_bsd(80, b_setgroups);
         reg_bsd(243, b_setgroups); // initgroups: mismo efecto que setgroups
+        reg_bsd(285, b_settid);
+        reg_bsd(286, b_gettid);
         reg_bsd(293, b_identitysvc);
         reg_bsd(350, b_audit);
         reg_bsd(357, b_getaudit_addr);

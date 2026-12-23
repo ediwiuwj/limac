@@ -17,7 +17,7 @@ use super::fs2::{
 use super::fs_ffi::{dfd_en_raiz_linux, linux_guest_es_ro, tahoe_linux_path};
 use super::poll_ffi::nucleo_poll;
 use super::runtime_ffi::{
-    Ctx, D_EFAULT, D_EINTR, D_EINVAL, D_ENOATTR, D_ENOTSUP, D_EROFS, D_ESRCH, __errno_location,
+    Ctx, D_EFAULT, D_EINTR, D_EINVAL, D_ENOATTR, D_ENOTSUP, D_EROFS, __errno_location,
     err_darwin, escribir_invitado, getpid, leer_invitado, leer_u32, logf_, reg_bsd, safe_read,
     safe_string,
 };
@@ -568,10 +568,6 @@ unsafe extern "C" fn bsd_utimes(c: *mut Ctx) -> c_long {
     ret_cint(unsafe { utimensat(AT_FDCWD_LINUX, p.as_ptr().cast(), ptr::null(), 0) })
 }
 
-unsafe extern "C" fn bsd_gettid(_c: *mut Ctx) -> c_long {
-    -D_ESRCH
-}
-
 unsafe extern "C" fn bsd_getgroups_provisional(c: *mut Ctx) -> c_long {
     let (n, dst) = unsafe { ((*c).a[0] as c_int, (*c).a[1]) };
     let mut g = [0 as c_uint; 64];
@@ -1104,7 +1100,7 @@ pub extern "C" fn emu_fs2_init() {
         reg_bsd(120, bsd_readv);
         reg_bsd(121, bsd_writev);
         reg_bsd(138, bsd_utimes);
-        reg_bsd(286, bsd_gettid);
+        // 286 (gettid) lo registra cred_ffi con la identidad por hilo.
         reg_bsd(79, bsd_getgroups_provisional);
         reg_bsd(93, bsd_select);
         reg_bsd(394, bsd_pselect);
