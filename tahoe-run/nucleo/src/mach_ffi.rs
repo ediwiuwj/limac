@@ -2580,6 +2580,16 @@ unsafe extern "C" fn mach_msg2(c: *mut Ctx) -> c_long {
         // SAFETY: copia `MachHdr` (24 bytes) en `req[..24]`.
         let hb = unsafe { slice::from_raw_parts((&h as *const MachHdr).cast::<u8>(), 24) };
         req[..24].copy_from_slice(hb);
+        // `mach_task_self()` (0x103) dentro de un descriptor significaría la tarea del receptor: se cambia por el
+        // puerto de tarea global del emisor (p. ej. el cliente de CoreAnimation que registra su tarea en WindowServer).
+        let tam = (ssize as usize).min(req.len());
+        if mensaje::lleva_tarea_propia(&req[..tam]) {
+            // SAFETY: crea o reutiliza el objeto `KO_TASK` del proceso actual.
+            let t = unsafe { kobj_make(KO_TASK, pid_actual()) };
+            if t != 0 {
+                mensaje::traducir_tarea_propia(&mut req[..tam], t);
+            }
+        }
         let to = if (options & 0x10) != 0 {
             // SAFETY: `c` válido.
             unsafe { ctx_arg(c, 7) as c_int }

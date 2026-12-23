@@ -153,6 +153,33 @@ pub unsafe extern "C" fn nucleo_descriptores(m: *const u8, tam: u32, out: *mut D
     }
 }
 
+/// Nombre de `mach_task_self()` en cada proceso del emulador.
+pub const TAREA_PROPIA: u32 = 0x103;
+
+/// ¿Lleva el mensaje un descriptor de puerto (de 12 bytes) con el nombre de la tarea propia del emisor?
+pub fn lleva_tarea_propia(m: &[u8]) -> bool {
+    let mut si = false;
+    let _ = descriptores(m, |d| si |= d.clase == Clase::Puerto as u8 && d.nombre == TAREA_PROPIA);
+    si
+}
+
+/// Cambia en los descriptores de puerto el nombre `0x103` (la tarea propia del emisor, que en el receptor
+/// significaría *su* tarea) por `tarea`, el puerto de tarea global del emisor. Devuelve cuántos cambió.
+pub fn traducir_tarea_propia(m: &mut [u8], tarea: u32) -> usize {
+    let mut offs = [0usize; 64];
+    let mut n = 0usize;
+    let _ = descriptores(m, |d| {
+        if d.clase == Clase::Puerto as u8 && d.nombre == TAREA_PROPIA && n < offs.len() {
+            offs[n] = d.off as usize;
+            n += 1;
+        }
+    });
+    for &o in &offs[..n] {
+        m[o..o + 4].copy_from_slice(&tarea.to_le_bytes());
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +274,21 @@ mod tests {
         assert_eq!(out[0].nombre, 7);
         // SAFETY: puntero nulo con tamaño 0.
         assert_eq!(unsafe { nucleo_descriptores(core::ptr::null(), 0, core::ptr::null_mut(), 0) }, -1);
+    }
+
+    #[test]
+    fn tarea_propia_se_traduce() {
+        let mut m = vec![0u8; 24 + 4 + 12 + 12];
+        m[0..4].copy_from_slice(&0x8000_0013u32.to_le_bytes());
+        m[24..28].copy_from_slice(&2u32.to_le_bytes());
+        m[28..32].copy_from_slice(&TAREA_PROPIA.to_le_bytes());
+        m[28 + 10] = 19;
+        m[40..44].copy_from_slice(&0x5503u32.to_le_bytes());
+        m[40 + 10] = 19;
+        assert!(lleva_tarea_propia(&m));
+        assert_eq!(traducir_tarea_propia(&mut m, 0x7a03), 1);
+        assert_eq!(u32::from_le_bytes(m[28..32].try_into().unwrap()), 0x7a03);
+        assert_eq!(u32::from_le_bytes(m[40..44].try_into().unwrap()), 0x5503);
+        assert!(!lleva_tarea_propia(&m));
     }
 }
