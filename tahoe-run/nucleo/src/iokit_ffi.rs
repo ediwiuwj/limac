@@ -3135,6 +3135,19 @@ impl IoState {
         );
         self.p_str(keys, b"IOClass", b"AppleKeyStore");
 
+        // AMFI: CVMServer le pide confiar en el cdhash de cada kernel de Core Image que compila para la CPU
+        // (selector 3). Sin este servicio los kernels no se cargan y Core Image no dibuja nada en modo CPU.
+        let amfi = self.ent_add(
+            res as i32,
+            b"AppleMobileFileIntegrity",
+            b"AppleMobileFileIntegrity",
+            b"IORegistryEntry IOService",
+            b"",
+            PL_SERVICE,
+            true,
+        );
+        self.p_str(amfi, b"IOClass", b"AppleMobileFileIntegrity");
+
         let smc = self.ent_add(
             acpi as i32,
             b"AppleSMC",
@@ -4339,6 +4352,15 @@ fn uc_watchdog(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
     c.nsout = 0;
     c.noutband = 0;
     0
+}
+
+/// `AppleMobileFileIntegrity`: el selector 3 recibe un cdhash (20 bytes, SHA-1 truncado o SHA-256 truncado)
+/// para confiar en código compilado al vuelo, como los kernels de Core Image que firma CVMServer. LiMac no
+/// aplica la validación de firmas al cargar, así que basta con aceptarlo. Los demás selectores no se conocen.
+fn uc_amfi(c: &mut UcCall<'_>) -> i32 {
+    c.nsout = 0;
+    c.noutband = 0;
+    if c.selector == 3 && !c.inband.is_empty() { 0 } else { K_IO_RETURN_UNSUPPORTED }
 }
 
 fn uc_es(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
@@ -5745,6 +5767,8 @@ fn dispatch_uc(st: &mut IoState, cls: &[u8], c: &mut UcCall<'_>) -> Option<i32> 
         Some(uc_apfs_container(st, c))
     } else if cls == b"AppleSMC" {
         Some(uc_smc(c))
+    } else if cls == b"AppleMobileFileIntegrity" {
+        Some(uc_amfi(c))
     } else if cls == b"com_apple_filesystems_lifs" {
         Some(uc_lifs(st, c))
     } else if cls == b"IOHIDSystem" {
