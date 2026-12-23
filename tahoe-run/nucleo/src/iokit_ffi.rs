@@ -2834,7 +2834,9 @@ impl IoState {
         self.p_u32(gpu, b"class-code", 0x030000);
         self.p_cstr(gpu, b"IOName", b"display");
         self.p_cstr(gpu, b"name", b"display");
-        self.p_cstr(gpu, b"device_type", b"display");
+        // Sin `device_type = display`: SPDisplaysReporter agrega la tarjeta una vez por ese campo y otra por
+        // `class-code` 0x03xxxx, así que con los dos salía repetida en system_profiler. Las Mac Intel reales
+        // tampoco lo llevan en la IGPU.
         self.p_cstr(gpu, b"model", if vendor == 0x8086 { b"Intel Graphics" } else { b"GPU" });
         let mut h1 = [0u8; 20];
         let mut h2 = [0u8; 20];
