@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicI8, AtomicI32, AtomicU32, Ordering};
 use super::candado;
 use super::fs::{LINUX_MOUNT_GUEST, LinuxRootMode};
 use super::iokit::{
-    AGDC_PIPELINE_CAP_SIZE, FB_BPR, FB_H, FB_MODE, FB_SHMEM_SIZE, FB_VRAM, FB_W,
+    AGDC_PIPELINE_CAP_SIZE, FB_BPR, FB_H, FB_MODE, FB_SHMEM_SIZE, FB_VRAM, FB_W, VRAM_ANUNCIADA_MB,
     K_IO_RETURN_BAD_ARGUMENT, K_IO_RETURN_NO_DEVICE, K_IO_RETURN_NO_MEMORY, K_IO_RETURN_NOT_FOUND,
     K_IO_RETURN_UNSUPPORTED, PL_DT, PL_POWER, PL_SERVICE, SF_MAX_PLANES, SfPlane,
     agdc_gpu_capability, agdc_logical_device_caps, agdc_pipeline_caps, agdc_vendor_info,
@@ -2835,6 +2835,9 @@ impl IoState {
         self.p_u32(gpu, b"AAPL,ig-platform-id", 0x0a26_0006);
         self.p_num(gpu, b"IOPCIExpressCapabilities", 2, 32);
         self.p_bool(gpu, b"built-in", true);
+        // Memoria de video anunciada (1 GB): como la dinámica de una gráfica integrada, sin reservar RAM.
+        self.p_u32(gpu, b"VRAM,totalMB", VRAM_ANUNCIADA_MB);
+        self.p_data(gpu, b"VRAM,totalsize", &(u64::from(VRAM_ANUNCIADA_MB) << 20).to_le_bytes());
 
         let fb_cls = fb_class_active();
         let fb_supers: &[u8] = if fb_cls == FB_CLASS_METAL {
@@ -2885,6 +2888,7 @@ impl IoState {
                 self.p_str(ta, b"MetalPluginClassName", b"TahoeMTLDevice");
             }
             self.p_str(ta, b"model", b"Tahoe GPU (Vulkan)");
+        self.p_u32(ta, b"VRAM,totalMB", VRAM_ANUNCIADA_MB);
             self.p_num(ta, b"IOAccelIndex", 0, 32);
             self.p_num(ta, b"IOAccelRevision", 2, 32);
             let sock = getenv_bytes(c"TAHOE_GPU_SOCK").unwrap_or(b"/dev/shm/tahoe-gpu.sock");

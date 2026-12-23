@@ -34,6 +34,8 @@ pub const FB_W: u32 = 1280;
 pub const FB_H: u32 = 800;
 pub const FB_BPR: u32 = FB_W * 4;
 pub const FB_VRAM: u32 = 16u32 << 20;
+/// Memoria de video que se anuncia a las apps (system_profiler, Metal). No reserva nada: la pantalla real sigue en `FB_VRAM`.
+pub const VRAM_ANUNCIADA_MB: u32 = 1024;
 pub const FB_MODE: u32 = 1;
 pub const FB_SHMEM_SIZE: usize = 240;
 
