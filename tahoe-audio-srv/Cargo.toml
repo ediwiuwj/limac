@@ -1,0 +1,11 @@
+[package]
+name = "tahoe-audio-srv"
+version = "0.1.0"
+edition = "2021"
+description = "El lado Linux del audio de tahoe-run: recibe el PCM de TahoeAudio.driver y lo manda a PipeWire, PulseAudio, ALSA o WAV"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
