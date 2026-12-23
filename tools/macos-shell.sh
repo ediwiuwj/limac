@@ -133,6 +133,7 @@ if [ "${TAHOE_BRIDGE:-1}" != 0 ]; then
 	[ -n "${TAHOE_BRIDGE_LOG:-}" ] && OSK_ENV+=(TAHOE_BRIDGE_LOG="$TAHOE_BRIDGE_LOG")
 fi
 [ -n "$OVERLAYS_VAL" ] && OSK_ENV+=(TAHOE_OVERLAYS="$OVERLAYS_VAL")
+[ -n "${TAHOE_CA_HOST_LIBRE:-}" ] && OSK_ENV+=(TAHOE_CA_HOST_LIBRE="$TAHOE_CA_HOST_LIBRE")
 MACOS_ENV=(PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/bash
 	TERM="${TERM:-xterm-256color}" LANG="${LANG:-es_ES.UTF-8}"
 	TAHOE_ROOT="$ROOT" TAHOE_CACHE_DIR="$CACHE" TAHOE_LOGFILE="$LOG" "${DEBUG_ENV[@]}" "${OSK_ENV[@]}")
