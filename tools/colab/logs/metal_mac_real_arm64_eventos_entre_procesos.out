@@ -1,0 +1,70 @@
+# metalprobe sobre una Mac real (no LiMac, no Colab), 2026-12-23 ~01:30 UTC
+# Máquina: macOS 26.6.2 (25G83), Apple M4 Pro (Virtual), arm64. GPU AppleParavirtDevice.
+# Fuente: rama Metal 40e45a3 (metalprobe.rs de 3547d80, con el modo evento-hijo).
+# Compilado aparte con cargo --release (rustc 1.94.1 de Homebrew); único cambio
+# local: en arm64 no existe objc_msgSend_stret, así que m0_stret usa objc_msgSend.
+# El objetivo es comprobar que la prueba memoria nueva (eventos entre procesos)
+# da lo mismo en Metal de Apple que en LiMac.
+rc_build=0
+=== metalprobe computo
+cómputo: CORRECTO; copia (blit): CORRECTA
+--- salida=0
+=== metalprobe render
+render: CORRECTO
+--- salida=0
+=== metalprobe profundidad
+profundidad: 0 fallos
+--- salida=0
+=== metalprobe msaa
+msaa: 0 fallos
+--- salida=0
+=== metalprobe memoria
+MTLCopyAllDevices: 1 dispositivos
+  0: AppleParavirtDevice «Apple Paravirtual device»
+MTLCreateSystemDefaultDevice: AppleParavirtDevice «Apple Paravirtual device»
+  ok    heapBufferSizeAndAlign(1000) = MTLSizeAndAlign { size: 1024, align: 256 }
+  ok    heapBufferSizeAndAlign: tamaño múltiplo de la alineación (MTLSizeAndAlign { size: 1024, align: 256 })
+  ok    heapTextureSizeAndAlign(64×64 RGBA8) = MTLSizeAndAlign { size: 16640, align: 256 }
+  ok    minimumLinearTextureAlignmentForPixelFormat(BGRA8) = 16
+  ok    minimumTextureBufferAlignmentForPixelFormat(BGRA8) = 16
+  ok    heap.protectionOptions = 0
+  ok    dos buffers del heap
+  ok    -[buffer heap] es el heap
+  ok    heap automático: heapOffset 0 y 0
+  ok    usedSize 2048
+  ok    maxAvailableSizeWithAlignment: 63488
+  ok    textura del heap (heapOffset 0)
+  ok    usedSize con la textura 18688
+  ok    soltar un buffer libera su sitio (18944 -> 18688)
+  ok    un buffer del dispositivo no tiene heap
+  ok    currentAllocatedSize 81920
+  ok    heap de colocación
+  ok    heap de colocación: buffer en 0 (heapOffset Some(0))
+  ok    heap de colocación: buffer en 1024 (heapOffset Some(1024))
+  ok    heap de colocación: textura en 2048 (heapOffset Some(2048))
+  ok    newFence
+  ok    newSharedEvent
+  ok    dos blits con fence: los datos llegan
+  ok    encodeSignalEvent: deja 5
+  ok    el oyente de 9 no oye 7
+  ok    waitUntilSignaledValue:7
+  ok    waitUntilSignaledValue:8 se agota
+  ok    el oyente oye 9 (9)
+  ok    encodeWaitForEvent: con el valor ya puesto
+  ok    newSharedEventHandle
+  ok    newSharedEventWithHandle: hereda valor (9)
+  ok    señalar por el handle se ve en el evento original (15)
+  PEND  NSKeyedArchiver de MTLSharedEventHandle (sin él no se prueba entre procesos)
+MTLCopyAllDevices: 1 dispositivos
+  0: AppleParavirtDevice «Apple Paravirtual device»
+MTLCreateSystemDefaultDevice: AppleParavirtDevice «Apple Paravirtual device»
+  ok    otro proceso recibe el puerto del evento
+  ok    evento entre procesos: el otro proceso señala 142 (142)
+  ok    evento entre procesos: el oyente oye 142
+  ok    evento entre procesos: el otro proceso hereda 100 y ve 143 (salida Some(0))
+  ok    soltar un evento suelta su puerto
+  ok    makeAliasable libera su sitio (18688 -> 17664)
+  PEND  newResidencySetWithDescriptor:error:
+memoria: CORRECTO, 2 pendientes conocidos
+--- salida=0
+# (Las líneas MTLCopyAllDevices repetidas son del proceso hijo "evento-hijo".)
