@@ -1733,6 +1733,30 @@ static IO_LOCK: Cerrojo<IoState> = Cerrojo::nuevo(IoState {
     fb_attr_nseen: 0,
 });
 
+/// Traza `TAHOE_IOKIT`: nombre y clase de una entrada del registro.
+fn traza_entrada(que: &CStr, e: &IoEnt) {
+    let n = e.name_bytes();
+    let c = e.cls_bytes();
+    // SAFETY: formato con longitudes explícitas; los punteros son de rebanadas vivas.
+    unsafe {
+        logf_(
+            c"      %s: %.*s <%.*s>\n".as_ptr(),
+            que.as_ptr(),
+            n.len() as c_int,
+            n.as_ptr(),
+            c.len() as c_int,
+            c.as_ptr(),
+        );
+    }
+}
+
+/// Traza `TAHOE_IOKIT`: un texto (p. ej. el diccionario de búsqueda), hasta 400 bytes.
+fn traza_texto(que: &CStr, t: &[u8]) {
+    let t = &t[..t.len().min(400)];
+    // SAFETY: formato con longitud explícita.
+    unsafe { logf_(c"      %s: %.*s\n".as_ptr(), que.as_ptr(), t.len() as c_int, t.as_ptr()) };
+}
+
 pub(crate) fn io_trace_on() -> bool {
     static CACHE: AtomicI8 = AtomicI8::new(-1);
     let v = CACHE.load(Ordering::Relaxed);
@@ -5996,6 +6020,9 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
     let self_idx = st.obj_idx_by_port(h.remote);
     let mut sbuf1 = [0u8; 4100];
     let mut sbuf2 = [0u8; 4100];
+    if io_trace_on() && ent >= 0 {
+        traza_entrada(c"sobre", &st.e[ent as usize]);
+    }
 
         match h.id {
             2877 => rp_u64(rep, h, 1),
@@ -6321,6 +6348,9 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                     match next_e {
                         None => reply_port(rep, h, 0, 17),
                         Some(e) => {
+                            if io_trace_on() {
+                                traza_entrada(c"siguiente", &st.e[e as usize]);
+                            }
                             let hp = st.ent_handle(e as usize);
                             reply_port(rep, h, hp, 17)
                         }
@@ -6410,7 +6440,11 @@ pub(crate) fn mig_iokit(h: &MachHdr, req: &[u8], rep: &mut [u8], handled: &mut b
                 let res_exp = matches!(h.id, 2857 | 2874);
                 q.ndr();
                 let m = if matches!(h.id, 2804 | 2873) {
-                    xml_parse(q.str_into(&mut sbuf1))
+                    let txt = q.str_into(&mut sbuf1);
+                    if io_trace_on() {
+                        traza_texto(c"diccionario", txt);
+                    }
+                    xml_parse(txt)
                 } else if res_exp {
                     q.match_ool()
                 } else {
