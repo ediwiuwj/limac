@@ -3395,7 +3395,9 @@ unsafe extern "C" fn mach_msg2(c: *mut Ctx) -> c_long {
             reply_begin(rep, &h, KERN_SUCCESS)
         }
         3405 => mig_task_info(&h, req, rep),
-        415 => mig_host_get_exception_ports(&h, rep),
+        // `{host,task,thread}_get_exception_ports`: ningún manejador registrado (`masksCnt = 0`).
+        // Sin 3414/3614 el manejador de excepciones de ContentIndex (mds) abortaba con MIG_BAD_ID.
+        415 | 3414 | 3614 => mig_host_get_exception_ports(&h, rep),
         4900 => {
             // mach_memory_entry_purgable_control (`osfmk/mach/memory_entry.defs`)
             let n0 = reply_begin(rep, &h, KERN_SUCCESS);
