@@ -1,0 +1,20 @@
+Colab con GPU T4 para la prueba de Metal en GPU real: Vulkan no arranca (23 dic 2026, Colab CLI desde la máquina Cursor)
+
+Máquina: Tesla T4, driver 580.82.07 (NVIDIA Open Kernel Module), x86_64, 12 GB RAM.
+Lo que trae: bibliotecas NVIDIA en /usr/lib64-nvidia (libGLX_nvidia, libnvidia-glcore, glvkspirv, gpucomp), libvulkan1,
+módulos nvidia, nvidia_drm y nvidia_modeset cargados, /sys/class/drm con card0 y renderD128; no trae manifiesto ICD de
+Vulkan ni /dev/dri ni /dev/nvidia-modeset.
+
+Intentos (todos dan lo mismo):
+  1. Manifiesto /usr/share/vulkan/icd.d/nvidia_icd.json apuntando a /usr/lib64-nvidia/libGLX_nvidia.so.0.
+  2. libnvidia-gl-580 y libnvidia-gpucomp-580 de la misma versión (580.82.07-0ubuntu1, repositorio CUDA de NVIDIA)
+     extraídos en /opt/nvgl, con su propio nvidia_icd.json. libGLX_nvidia es idéntica byte a byte a la de Colab.
+  3. mknod /dev/nvidia-modeset (195,254) y /dev/dri/card0 (226,0) + renderD128 (226,128).
+  Resultado de vulkaninfo --summary en los tres:
+    loader_scanned_icd_add: Could not get 'vkCreateInstance' via 'vk_icdGetInstanceProcAddr' for ICD .../libGLX_nvidia.so.0
+    vkCreateInstance failed with ERROR_INCOMPATIBLE_DRIVER
+  strace: el driver carga glcore, glsi, gpucomp y tls, y no hace ni un ioctl ni abre /dev/nvidiactl: se rinde antes de
+  tocar la GPU (sí busca /dev/dri 32 veces).
+
+Conclusión: en Colab la T4 sirve para CUDA pero el driver no ofrece Vulkan en ese contenedor. La prueba en GPU real
+necesita otra máquina con Vulkan de verdad. Sesión de Colab detenida al terminar.
