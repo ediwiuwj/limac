@@ -1,0 +1,11 @@
+# metalprobe nsxpc en la Mac real (23 dic 2026)
+# Máquina: Mac en la nube de Eduardo, macOS 26.6.2, Apple Silicon virtual (AppleParavirtDevice).
+# Fuente: tahoe-metal/src/bin/metalprobe.rs de Metal 3f48273 (objc.rs local con cfg aarch64 en m0_stret, sin cambios aquí).
+# cargo build --release: Finished (1 aviso). 3 corridas:
+MTLCreateSystemDefaultDevice: AppleParavirtDevice «Apple Paravirtual device»
+nsxpc-hijo: llegó MTLSharedEventHandle con valor 42
+nsxpc: holas=1 valor=42 salida del hijo Some(0)
+nsxpc: CORRECTO (el handle viajó por NSXPC y el otro proceso señaló 42)
+rc=0
+(corridas 2 y 3: salida idéntica, rc=0)
+# => 3/3 CORRECTO, igual que en LiMac (Cursor: 3/3 con rgfx y 3/3 por la ruta LiMac, Metal 01afdc1 y e1bf9b6).
