@@ -3433,7 +3433,8 @@ unsafe extern "C" fn mach_msg2(c: *mut Ctx) -> c_long {
                 // SAFETY: formato literal.
                 unsafe {
                     logf_(
-                        c"    mach_msg2: opciones=0x%lx %s id=%d destino=0x%x local=0x%x (%u bytes, bits=0x%x) sin implementar -> MIG_BAD_ID\n".as_ptr(),
+                        c"    mach_msg2: <%d> opciones=0x%lx %s id=%d destino=0x%x local=0x%x (%u bytes, bits=0x%x) sin implementar -> MIG_BAD_ID\n".as_ptr(),
+                        pid_actual(),
                         options as c_ulong,
                         if kobject { c"kobject".as_ptr() } else { c"puerto".as_ptr() },
                         h.id,
