@@ -1,0 +1,44 @@
+# Cuelgue raro de ruby al salir: diagnóstico y arreglo (23 dic 2026, máquina Linux "Cursor", sin GPU)
+# Revisión base: Metal 1a2f4da. rustc 1.100.1. Prueba: tools/diag/msh.sh con 6 rondas x 3 `/usr/bin/ruby -e 1`
+# en paralelo por arranque, vigilante de 40 s dentro del invitado (COLGADO = no terminó en 40 s).
+
+## Antes (binario de 1a2f4da)
+arranque A: COLGADO 1 (de 3 en el primer ruby_audio), arranque B: 1 de 3 en paralelo
+cazar  (STACKS):        2 de 18
+cazar2 (MACH=1):        6 de 18
+cazar3 (STACKS+ALL):    6 de 18
+cazar4 (sin diag):      4 de 18 (arranque 1)
+
+## Estado en Linux de un ruby colgado (pid invitado 7946)
+hilo líder (principal): Z (zombi: salió con SYS_exit, no con exit_group)
+hilo temporizador:      S wchan=do_poll  poll(fd, 1, -1)  (espera infinita)
+Traza MACH previa: el principal hace __pthread_canceled(0) tras una llamada cortada por SIGVTALRM,
+luego __disable_threadsignal, limpieza de puertos del hilo y __bsdthread_terminate ("THR termina hilo").
+
+## Causa
+bsd 333 __pthread_canceled(0) devolvía 0 sin cancelación pendiente. En XNU 0 significa "cancelado":
+libsystem_kernel (_pthread_exit_if_canceled) lo consulta cuando una llamada cancelable vuelve con EINTR
+y, si recibe 0, hace pthread_exit. El principal salía solo y el proceso seguía vivo con el temporizador.
+
+## Solo arreglo de __pthread_kill (puerto 0x203 del principal resuelto con el registro local)
+arranques 1..4: 4, 12, 11, 8 de 18 colgados (empeora: más señales llegan al principal -> más EINTR)
+
+## Con los dos arreglos (__pthread_kill + __pthread_canceled como XNU)
+build.sh rc=0
+cargo test --lib: test result: ok. 214 passed; 0 failed
+arranque 1: ronda1 t=0s ronda2 t=1s ronda3 t=0s ronda4 t=0s ronda5 t=0s ronda6 t=1s
+arranque 2: ronda1 t=1s ronda2 t=0s ronda3 t=0s ronda4 t=0s ronda5 t=1s ronda6 t=0s
+arranque 3: ronda1 t=0s ronda2 t=1s ronda3 t=0s ronda4 t=0s ronda5 t=0s ronda6 t=1s
+arranque 4: ronda1 t=0s ronda2 t=0s ronda3 t=1s ronda4 t=0s ronda5 t=0s ronda6 t=0s
+=> 0 de 72 colgados
+
+## bateria.sh (REPETICIONES=1, MEM_T1=60, MEM_T2=120, macOS 26 completo en /home/ubuntu/lm/macos)
+discos/diskutil_completo: fallos=0
+iokit_linux.sh: fallos=0 (9/9)
+llaveros.sh: todo rc=0
+shell_survey: OK=77 NO_DISP=2 ERR=3 COLGADA=0 SEÑAL=0
+  ERR 71 ping -c 1 127.0.0.1 -> "ping: socket: Permission denied" (la máquina Cursor no permite sockets ICMP; ajeno al cambio)
+  ERR 1 python3 / open -h -> sin Xcode CLT (esperados)
+shell: 26/26, señales externas 3/3, PTY 4/4
+RESUMEN BATERÍA: fallos=1 (solo el ping de arriba)
+shm_fugas.py --verificar-limpio: 0 activos, 0 huérfanos

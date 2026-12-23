@@ -291,6 +291,7 @@ extern "C" {
     fn memfd_reopen();
     fn reenable_dispatch();
     fn thread_reg_forked_child();
+    fn thread_reg_tid_por_puerto(port: u32) -> i32;
     fn execwatch_notify();
     fn ports_inherit_env(out: *mut [c_char; 40], max: c_int) -> c_int;
     fn cred_euid() -> u32;
@@ -1652,8 +1653,14 @@ unsafe extern "C" fn bsd_pthread_kill(c: *mut Ctx) -> c_long {
     // SAFETY: `tahoe_g_thread_port_get` lee el puerto del hilo actual.
     let self_port = unsafe { tahoe_g_thread_port_get() };
     let self_tid = tid_actual();
+    // SAFETY: `thread_reg_tid_por_puerto` sólo lee el registro local de hilos.
+    let local_tid = unsafe { thread_reg_tid_por_puerto(target_port) };
     let target_tid = if target_port == 0 || target_port == self_port {
         self_tid
+    } else if local_tid > 0 {
+        // El registro local conoce también el puerto del hilo principal (0x203), que no está en `kobjs`: sin esto la
+        // señal que otro hilo manda al principal (p. ej. SIGVTALRM del temporizador de ruby) caía en el emisor.
+        c_long::from(local_tid)
     } else {
         let mut kt: c_int = 0;
         let mut tid: i32 = 0;
@@ -5624,11 +5631,16 @@ unsafe extern "C" fn bsd_pthread_canceled(c: *mut Ctx) -> c_long {
     let action = unsafe { (*c).a[0] as i32 };
     let ts = thread_state();
     match action {
+        // Como XNU: 0 sólo si hay una cancelación pendiente (y la consume); si no, EINVAL. libsystem_kernel llama a
+        // `__pthread_canceled(0)` cuando una llamada cancelable devuelve EINTR y, si recibe 0, hace `pthread_exit`.
+        // Antes devolvíamos 0 sin cancelación: una señal que cortaba una llamada (p. ej. SIGVTALRM del temporizador de
+        // ruby) terminaba el hilo principal y el proceso quedaba vivo con el resto de hilos.
         0 => {
             if ts.cancel_pending && !ts.cancel_disabled {
-                -D_EINTR
-            } else {
+                ts.cancel_pending = false;
                 0
+            } else {
+                -D_EINVAL
             }
         }
         1 => {

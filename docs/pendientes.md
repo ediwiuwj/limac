@@ -13,6 +13,11 @@ Lista de trabajo del macOS 26 completo sobre tahoe-run, en orden de prioridad. S
 
 
 ## Hecho recientemente
+- **Cuelgue raro de `ruby` al salir (23 dic 2026, validado en Cursor):**
+  - Causa: `__pthread_canceled(0)` (`bsd 333`, `proc_ffi.rs`) respondía al revés que XNU: devolvía `0` sin cancelación pendiente. libsystem_kernel lo consulta cuando una llamada cancelable vuelve con `EINTR` y, si recibe `0`, hace `pthread_exit`. Cuando el `SIGVTALRM` del hilo temporizador de ruby cortaba una llamada del hilo principal, éste salía solo y el proceso quedaba vivo (líder zombi) con el temporizador en `poll` infinito.
+  - Arreglo: `0` sólo con cancelación pendiente (y la consume); si no, `EINVAL`, como XNU.
+  - Además `__pthread_kill` (`bsd 328`) resolvía el puerto destino sólo con `kobjs`, donde no está el del hilo principal (`0x203`), y la señal caía en el hilo que la mandaba; ahora consulta primero el registro local de hilos (`thread_reg_tid_por_puerto`, `main_ffi.rs`).
+  - Resultado con 3 `ruby -e 1` en paralelo (6 rondas por arranque): antes 2 a 4 de 18 colgados por arranque (de 9 a 12 de 18 con sólo el arreglo de `__pthread_kill`); ahora **0 de 72** en 4 arranques. `cargo test --lib` 214/214. Log: `tools/colab/logs/metal_cursor_ruby_cancel.out`.
 - **Swizzle de texturas Metal (`MTLTextureSwizzleChannels`, 19/19 íconos del Dock en `TAHOE_METAL`, 13 dic 2026):**
   - Implementada la lectura de `MTLTextureDescriptor.swizzle`, el getter `-[TahoeMTLTexture swizzle]` y `newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:` (con composición de swizzle heredado) en `tahoe-metal/src/render.rs`, enviados de forma retrocompatible en `tipo::TEXTURA` y `tipo::TEXTURA_VISTA`.
   - Generalizado `swizzle_componentes` + `Motor::aplicar_swizzle` / `vista_textura` en `tahoe-gpu/src/{formatos.rs,motor.rs,servir.rs}` (unificando `A8Unorm` y swizzles arbitrarios como `RG8Unorm` luminancia+alfa `(R, R, R, G)`).

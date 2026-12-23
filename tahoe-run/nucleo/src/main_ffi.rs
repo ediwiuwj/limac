@@ -694,6 +694,13 @@ fn thread_reg_find_by_port(port: u32) -> Option<&'static LocalThreadSlot> {
     None
 }
 
+/// TID Linux del hilo de este proceso cuyo puerto es `port`, o 0 si no hay ninguno. Incluye el hilo principal, que se
+/// registra con `PORT_THREAD_SELF` (0x203) y no tiene entrada `KO_THREAD` en la tabla compartida.
+#[no_mangle]
+pub extern "C" fn thread_reg_tid_por_puerto(port: u32) -> i32 {
+    thread_reg_find_by_port(port).map_or(0, |slot| slot.tid.load(Ordering::Acquire))
+}
+
 fn thread_reg_find_by_port_or_tid(port: u32, tid: i32) -> Option<&'static LocalThreadSlot> {
     for slot in &LOCAL_THREADS {
         if slot.port.load(Ordering::Acquire) == port {
