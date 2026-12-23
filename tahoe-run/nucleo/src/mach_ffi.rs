@@ -2353,6 +2353,8 @@ fn user_receive(c: *mut Ctx, options: u64, buf: u64, rcv_name: u32, rcvsize: u32
     // SAFETY: literal NUL-terminado.
     if unsafe { access(c"/dev/shm/tahoe-mach-trace".as_ptr(), 0) == 0 } {
         let mut hh = [0u32; 6];
+        // Código de retorno MIG de una respuesta de error (cabecera + NDR + `RetCode`, 36 bytes).
+        let mut ret_mig: i32 = 0;
         if r == 0 {
             let mut hb = [0u8; 24];
             if leer_invitado(buf, &mut hb).is_ok() {
@@ -2360,17 +2362,22 @@ fn user_receive(c: *mut Ctx, options: u64, buf: u64, rcv_name: u32, rcvsize: u32
                     hh[i] = u32::from_le_bytes(hb[i * 4..i * 4 + 4].try_into().unwrap());
                 }
             }
+            let mut rb = [0u8; 4];
+            if hh[1] == 36 && leer_invitado(buf + 32, &mut rb).is_ok() {
+                ret_mig = i32::from_le_bytes(rb);
+            }
         }
         // SAFETY: formato literal.
         unsafe {
             logf_(
-                c"    MT pid=%d.%ld recv port=0x%x r=0x%lx id=%d size=%u\n".as_ptr(),
+                c"    MT pid=%d.%ld recv port=0x%x r=0x%lx id=%d size=%u ret=%d\n".as_ptr(),
                 pid_actual(),
                 tid_actual(),
                 rcv_name,
                 r,
                 hh[5] as i32,
                 hh[1],
+                ret_mig,
             );
         }
         if r == MACH_RCV_TIMED_OUT && unsafe { access(c"/dev/shm/tahoe-stacks".as_ptr(), 0) == 0 } {
