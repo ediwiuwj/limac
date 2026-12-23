@@ -65,6 +65,12 @@ fn main() {
         if std::env::args().nth(1).as_deref() == Some("msaa") {
             std::process::exit(msaa(d));
         }
+        if std::env::args().nth(1).as_deref() == Some("nsxpc") {
+            std::process::exit(nsxpc(d));
+        }
+        if std::env::args().nth(1).as_deref() == Some("nsxpc-hijo") {
+            std::process::exit(nsxpc_hijo(d));
+        }
         if std::env::args().nth(1).as_deref() == Some("evento-hijo") {
             std::process::exit(evento_hijo(d));
         }
@@ -529,7 +535,7 @@ fn memoria(d: Id) -> i32 {
             objc::m1::<u64, ()>(ev, "setSignaledValue:", 100);
             OIDO.store(0, std::sync::atomic::Ordering::SeqCst);
             objc::m3::<Id, u64, *const Bloque, ()>(ev, "notifyListener:atValue:block:", oyente, 142, &bloque);
-            let (hijo, mandado) = lanzar_con_puerto(objc::m0(ev, "eventPort"));
+            let (hijo, mandado) = lanzar_con_puerto(objc::m0(ev, "eventPort"), "evento-hijo");
             ver(mandado, "otro proceso recibe el puerto del evento");
             let visto = objc::m2::<u64, u64, i8>(ev, "waitUntilSignaledValue:timeoutMS:", 142, 10000) != 0;
             ver(visto, &format!("evento entre procesos: el otro proceso señala 142 ({})", objc::m0::<u64>(ev, "signaledValue")));
@@ -609,12 +615,12 @@ extern "C" {
 /// Identificador de los mensajes entre `lanzar_con_puerto` y `evento_hijo`.
 const MSG_EVENTO: u32 = 0x4c4d_4556;
 
-/// Lanza este mismo programa en modo `evento-hijo` y le manda un derecho de envío de `puerto`. El hijo hereda un puerto
+/// Lanza este mismo programa en modo `modo` (`evento-hijo` o `nsxpc-hijo`) y le manda un derecho de envío de `puerto`. El hijo hereda un puerto
 /// registrado (`mach_ports_register`), pide por él y recibe el derecho en la respuesta. Devuelve si se mandó.
 ///
 /// # Safety
 /// `puerto` es un derecho de envío de esta tarea.
-unsafe fn lanzar_con_puerto(puerto: u32) -> (Option<std::process::Child>, bool) {
+unsafe fn lanzar_con_puerto(puerto: u32, modo: &str) -> (Option<std::process::Child>, bool) {
     let mut buzon = 0u32;
     if mach_port_allocate(mach_task_self_, 1, &mut buzon) != 0 || mach_port_insert_right(mach_task_self_, buzon, buzon, 20) != 0 {
         return (None, false);
@@ -623,7 +629,7 @@ unsafe fn lanzar_con_puerto(puerto: u32) -> (Option<std::process::Child>, bool) 
         return (None, false);
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| "/private/var/tmp/metalprobe".into());
-    let hijo = std::process::Command::new(exe).arg("evento-hijo").spawn().ok();
+    let hijo = std::process::Command::new(exe).arg(modo).spawn().ok();
     mach_ports_register(mach_task_self_, [0u32; 3].as_ptr(), 3);
     // Cabecera: bits, tamaño, destino, respuesta, voucher, id. MACH_RCV_MSG | MACH_RCV_TIMEOUT.
     let mut m = [0u32; 64];
@@ -638,27 +644,39 @@ unsafe fn lanzar_con_puerto(puerto: u32) -> (Option<std::process::Child>, bool) 
     (hijo, ok)
 }
 
+/// Pide al padre, por el puerto que dejó registrado `lanzar_con_puerto`, el derecho de envío que manda.
+///
+/// # Safety
+/// Solo en un hijo lanzado por `lanzar_con_puerto`.
+unsafe fn recibir_puerto(quien: &str) -> Result<u32, i32> {
+    let (mut puertos, mut n, mut mio) = (std::ptr::null_mut::<u32>(), 0u32, 0u32);
+    if mach_ports_lookup(mach_task_self_, &mut puertos, &mut n) != 0 || n < 3 || *puertos.add(2) == 0 {
+        eprintln!("{quien}: sin puerto registrado");
+        return Err(20);
+    }
+    if mach_port_allocate(mach_task_self_, 1, &mut mio) != 0 {
+        return Err(21);
+    }
+    // COPY_SEND al padre, MAKE_SEND_ONCE para la respuesta; enviar y recibir con plazo.
+    let mut m = [0u32; 64];
+    m[..6].copy_from_slice(&[19 | 21 << 8, 24, *puertos.add(2), mio, 0, MSG_EVENTO]);
+    let r = mach_msg(m.as_mut_ptr(), 0x113, 24, 256, mio, 10000, 0);
+    if r != 0 || m[5] != MSG_EVENTO || m[6] != 1 || m[7] == 0 {
+        eprintln!("{quien}: mach_msg 0x{r:x}, descriptores {}, puerto 0x{:x}", m[6], m[7]);
+        return Err(22);
+    }
+    Ok(m[7])
+}
+
 /// El otro proceso de la prueba de eventos: hace un evento del puerto que recibe, mira su valor, lo señala y espera al padre.
 fn evento_hijo(d: Id) -> i32 {
-    // SAFETY: d es un MTLDevice; mensajes Mach con búfer propio y tamaños dentro de él.
+    // SAFETY: d es un MTLDevice; el puerto viene de lanzar_con_puerto.
     unsafe {
-        let (mut puertos, mut n, mut mio) = (std::ptr::null_mut::<u32>(), 0u32, 0u32);
-        if mach_ports_lookup(mach_task_self_, &mut puertos, &mut n) != 0 || n < 3 || *puertos.add(2) == 0 {
-            eprintln!("evento-hijo: sin puerto registrado");
-            return 20;
-        }
-        if mach_port_allocate(mach_task_self_, 1, &mut mio) != 0 {
-            return 21;
-        }
-        // COPY_SEND al padre, MAKE_SEND_ONCE para la respuesta; enviar y recibir con plazo.
-        let mut m = [0u32; 64];
-        m[..6].copy_from_slice(&[19 | 21 << 8, 24, *puertos.add(2), mio, 0, MSG_EVENTO]);
-        let r = mach_msg(m.as_mut_ptr(), 0x113, 24, 256, mio, 10000, 0);
-        if r != 0 || m[5] != MSG_EVENTO || m[6] != 1 || m[7] == 0 {
-            eprintln!("evento-hijo: mach_msg 0x{r:x}, descriptores {}, puerto 0x{:x}", m[6], m[7]);
-            return 22;
-        }
-        let ev: Id = objc::m1(d, "newSharedEventWithMachPort:", m[7]);
+        let puerto = match recibir_puerto("evento-hijo") {
+            Ok(p) => p,
+            Err(c) => return c,
+        };
+        let ev: Id = objc::m1(d, "newSharedEventWithMachPort:", puerto);
         if ev.is_null() {
             eprintln!("evento-hijo: newSharedEventWithMachPort: nil");
             return 23;
@@ -700,6 +718,227 @@ fn senalar_handle(d: Id, ruta: &str, val: u64) -> i32 {
         }
         objc::m1::<u64, ()>(ev, "setSignaledValue:", val);
         0
+    }
+}
+
+// ---- NSXPC: el MTLSharedEventHandle viaja por una conexión NSXPC de verdad entre dos procesos ----
+//
+// El padre abre un NSXPCListener anónimo y pasa el puerto de su endpoint al hijo (xpc_endpoint_copy_listener_port_4sim
+// y xpc_endpoint_create_mach_port_4sim, por el buzón de `lanzar_con_puerto`). El hijo se conecta y manda `hola`; el
+// padre contesta por la misma conexión con `senal:valor:`, que lleva el handle del evento, y el hijo señala el evento
+// con él. Es el camino que usa Apple para compartir un MTLSharedEvent entre procesos.
+
+static XPC_HANDLE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static XPC_DEV: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static XPC_VISTO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static XPC_HOLAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+extern "C" {
+    fn objc_allocateProtocol(nombre: *const c_char) -> *mut c_void;
+    fn objc_registerProtocol(p: *mut c_void);
+    fn protocol_addMethodDescription(p: *mut c_void, s: objc::Sel, tipos: *const c_char, requerido: i8, instancia: i8);
+}
+
+/// Símbolo de cualquier biblioteca ya cargada (RTLD_DEFAULT).
+unsafe fn simbolo_global(nombre: &CStr) -> *mut c_void {
+    dlsym(-2isize as *mut c_void, nombre.as_ptr())
+}
+
+/// El protocolo `TahoeSenalEvento` con `hola` y `senal:valor:`. NSXPCInterface exige las firmas extendidas que solo
+/// escribe clang; un protocolo hecho en tiempo de ejecución no las tiene, así que se apuntan a mano en el campo
+/// `extendedMethodTypes` de protocol_t (desplazamiento 72 en 64 bits, en el orden en que se añadieron los métodos).
+unsafe fn protocolo_xpc() -> *mut c_void {
+    let ya = objc::objc_getProtocol(c"TahoeSenalEvento".as_ptr());
+    if !ya.is_null() {
+        return ya;
+    }
+    let p = objc_allocateProtocol(c"TahoeSenalEvento".as_ptr());
+    if p.is_null() {
+        return p;
+    }
+    protocol_addMethodDescription(p, objc::sel("hola"), c"v16@0:8".as_ptr(), 1, 1);
+    protocol_addMethodDescription(p, objc::sel("senal:valor:"), c"v32@0:8@16Q24".as_ptr(), 1, 1);
+    let ext = Box::leak(Box::new([
+        c"v16@0:8".as_ptr(),
+        c"v32@0:8@\"MTLSharedEventHandle\"16Q24".as_ptr(),
+    ]));
+    let tam = *(p as *const u8).add(64).cast::<u32>();
+    if tam >= 80 {
+        *(p as *mut u8).add(72).cast::<*const *const c_char>() = ext.as_ptr();
+    } else {
+        eprintln!("nsxpc: protocol_t de {tam} bytes, sin sitio para las firmas extendidas");
+    }
+    objc_registerProtocol(p);
+    p
+}
+
+extern "C" fn xpc_hola(_y: Id, _s: objc::Sel) {
+    XPC_HOLAS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: se llama dentro de un mensaje NSXPC, así que hay conexión actual.
+    unsafe {
+        let con: Id = objc::m0(objc::clase("NSXPCConnection"), "currentConnection");
+        if con.is_null() {
+            eprintln!("nsxpc: hola sin conexión actual");
+            return;
+        }
+        let prox: Id = objc::m0(con, "remoteObjectProxy");
+        let h = XPC_HANDLE.load(std::sync::atomic::Ordering::SeqCst);
+        objc::m2::<Id, u64, ()>(prox, "senal:valor:", h, 42);
+    }
+}
+
+extern "C" fn xpc_senal(_y: Id, _s: objc::Sel, h: Id, v: u64) {
+    // SAFETY: h es el MTLSharedEventHandle que decodificó NSXPC; el dispositivo se guardó antes de conectar.
+    unsafe {
+        let d = XPC_DEV.load(std::sync::atomic::Ordering::SeqCst);
+        if h.is_null() || d.is_null() {
+            eprintln!("nsxpc-hijo: senal:valor: con handle {h:?}");
+            XPC_VISTO.store(1, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        println!("nsxpc-hijo: llegó {} con valor {v}", objc::nombre_clase(objc::object_getClass(h)));
+        let ev: Id = objc::m1(d, "newSharedEventWithHandle:", h);
+        if ev.is_null() {
+            eprintln!("nsxpc-hijo: newSharedEventWithHandle: nil");
+            XPC_VISTO.store(2, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        objc::m1::<u64, ()>(ev, "setSignaledValue:", v);
+        XPC_VISTO.store(v, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+extern "C" fn xpc_aceptar(_y: Id, _s: objc::Sel, _l: Id, con: Id) -> i8 {
+    // SAFETY: con es la NSXPCConnection nueva que entrega el listener.
+    unsafe {
+        preparar_conexion(con);
+    }
+    1
+}
+
+/// Interfaz, objeto exportado y proxy remoto iguales en los dos lados, y `resume`.
+unsafe fn preparar_conexion(con: Id) {
+    let iface: Id = objc::m1(objc::clase("NSXPCInterface"), "interfaceWithProtocol:", protocolo_xpc());
+    objc::m1::<Id, ()>(con, "setExportedInterface:", iface);
+    objc::m1::<Id, ()>(con, "setRemoteObjectInterface:", iface);
+    objc::m1::<Id, ()>(con, "setExportedObject:", objc::m0::<Id>(objc::m0::<Id>(clase_xpc("TahoeXPCObjeto"), "alloc"), "init"));
+    objc::m0::<()>(con, "resume");
+}
+
+/// Clases del objeto exportado y del delegado del listener (subclases de NSObject).
+unsafe fn clase_xpc(nombre: &str) -> objc::Class {
+    let c = objc::clase(nombre);
+    if !c.is_null() {
+        return c;
+    }
+    let n = std::ffi::CString::new(nombre).unwrap();
+    let c = objc::objc_allocateClassPair(objc::clase("NSObject"), n.as_ptr(), 0);
+    if nombre == "TahoeXPCObjeto" {
+        objc::metodo(c, "hola", xpc_hola as objc::Imp, "v16@0:8");
+        objc::metodo(c, "senal:valor:", xpc_senal as objc::Imp, "v32@0:8@16Q24");
+        objc::class_addProtocol(c, protocolo_xpc());
+    } else {
+        objc::metodo(c, "listener:shouldAcceptNewConnection:", xpc_aceptar as objc::Imp, "c32@0:8@16@24");
+    }
+    objc::objc_registerClassPair(c);
+    c
+}
+
+/// Prueba NSXPC: lanza el hijo, le pasa el endpoint del listener y espera a que señale 42 con el handle recibido.
+fn nsxpc(d: Id) -> i32 {
+    // SAFETY: d es un MTLDevice; Foundation (NSXPC) y libxpc vienen en la caché de dyld.
+    unsafe {
+        if objc::clase("NSXPCListener").is_null() {
+            eprintln!("nsxpc: sin NSXPCListener");
+            return 30;
+        }
+        let copiar = simbolo_global(c"xpc_endpoint_copy_listener_port_4sim");
+        if copiar.is_null() {
+            eprintln!("nsxpc: sin xpc_endpoint_copy_listener_port_4sim");
+            return 31;
+        }
+        let copiar: unsafe extern "C" fn(Id) -> u32 = std::mem::transmute(copiar);
+        let ev: Id = objc::m0(d, "newSharedEvent");
+        objc::m1::<u64, ()>(ev, "setSignaledValue:", 7);
+        let h: Id = objc::m0(ev, "newSharedEventHandle");
+        if h.is_null() {
+            eprintln!("nsxpc: newSharedEventHandle nil");
+            return 32;
+        }
+        println!("nsxpc: handle {}", objc::nombre_clase(objc::object_getClass(h)));
+        XPC_HANDLE.store(h, std::sync::atomic::Ordering::SeqCst);
+        let lis: Id = objc::m0(objc::m0::<Id>(objc::clase("NSXPCListener"), "anonymousListener"), "retain");
+        let del: Id = objc::m0(objc::m0::<Id>(clase_xpc("TahoeXPCDelegado"), "alloc"), "init");
+        objc::m1::<Id, ()>(lis, "setDelegate:", del);
+        objc::m0::<()>(lis, "resume");
+        let ep: Id = objc::m0(lis, "endpoint");
+        let responde = |o: Id, s: &str| objc::m1::<objc::Sel, i8>(o, "respondsToSelector:", objc::sel(s)) != 0;
+        if ep.is_null() || !responde(ep, "_endpoint") {
+            eprintln!("nsxpc: endpoint {ep:?} sin _endpoint");
+            return 33;
+        }
+        let puerto = copiar(objc::m0(ep, "_endpoint"));
+        println!("nsxpc: puerto del listener 0x{puerto:x}");
+        let (hijo, mandado) = lanzar_con_puerto(puerto, "nsxpc-hijo");
+        if !mandado {
+            eprintln!("nsxpc: no se pudo pasar el puerto al hijo");
+            return 34;
+        }
+        let ok = objc::m2::<u64, u64, i8>(ev, "waitUntilSignaledValue:timeoutMS:", 42, 15000) != 0;
+        let salida = hijo.and_then(|mut h| h.wait().ok()).and_then(|s| s.code());
+        let holas = XPC_HOLAS.load(std::sync::atomic::Ordering::SeqCst);
+        let v: u64 = objc::m0(ev, "signaledValue");
+        println!("nsxpc: holas={holas} valor={v} salida del hijo {salida:?}");
+        if ok && salida == Some(0) {
+            println!("nsxpc: CORRECTO (el handle viajó por NSXPC y el otro proceso señaló 42)");
+            0
+        } else {
+            println!("nsxpc: FALLA");
+            35
+        }
+    }
+}
+
+/// El hijo de la prueba NSXPC: rehace el endpoint con el puerto recibido, se conecta, manda `hola` y espera el handle.
+fn nsxpc_hijo(d: Id) -> i32 {
+    // SAFETY: d es un MTLDevice; el puerto viene de lanzar_con_puerto.
+    unsafe {
+        XPC_DEV.store(d, std::sync::atomic::Ordering::SeqCst);
+        let puerto = match recibir_puerto("nsxpc-hijo") {
+            Ok(p) => p,
+            Err(c) => return c,
+        };
+        let crear = simbolo_global(c"xpc_endpoint_create_mach_port_4sim");
+        if crear.is_null() {
+            eprintln!("nsxpc-hijo: sin xpc_endpoint_create_mach_port_4sim");
+            return 40;
+        }
+        let crear: unsafe extern "C" fn(u32) -> Id = std::mem::transmute(crear);
+        let xe = crear(puerto);
+        let ep: Id = objc::m0(objc::m0::<Id>(objc::clase("NSXPCListenerEndpoint"), "alloc"), "init");
+        if xe.is_null() || objc::m1::<objc::Sel, i8>(ep, "respondsToSelector:", objc::sel("_setEndpoint:")) == 0 {
+            eprintln!("nsxpc-hijo: endpoint xpc {xe:?}, sin _setEndpoint:");
+            return 41;
+        }
+        objc::m1::<Id, ()>(ep, "_setEndpoint:", xe);
+        let con: Id = objc::m1(objc::m0::<Id>(objc::clase("NSXPCConnection"), "alloc"), "initWithListenerEndpoint:", ep);
+        preparar_conexion(con);
+        objc::m0::<()>(objc::m0::<Id>(con, "remoteObjectProxy"), "hola");
+        let t = std::time::Instant::now();
+        while XPC_VISTO.load(std::sync::atomic::Ordering::SeqCst) == 0 && t.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        match XPC_VISTO.load(std::sync::atomic::Ordering::SeqCst) {
+            42 => 0,
+            0 => {
+                eprintln!("nsxpc-hijo: no llegó senal:valor: en 10 s");
+                42
+            }
+            v => {
+                eprintln!("nsxpc-hijo: senal:valor: falló ({v})");
+                43
+            }
+        }
     }
 }
 

@@ -1,0 +1,32 @@
+NSXPC real con MTLSharedEventHandle entre dos procesos: máquina Cursor (Ubuntu 24.04 x86_64, llvmpipe), 23 dic 2026
+Revisión: Metal 0a726aa + "metalprobe nsxpc" (este commit). tahoe-run ya compilado de 0a726aa.
+
+Qué hace la prueba (metalprobe nsxpc / nsxpc-hijo)
+  El padre crea un MTLSharedEvent, saca su handle y abre un NSXPCListener anónimo. Pasa al hijo el puerto del
+  endpoint (xpc_endpoint_copy_listener_port_4sim -> buzón de lanzar_con_puerto -> xpc_endpoint_create_mach_port_4sim
+  + -[NSXPCListenerEndpoint _setEndpoint:]). El hijo abre una NSXPCConnection con ese endpoint y manda "hola"; el padre
+  contesta por la misma conexión con senal:valor: (el handle y 42). El hijo hace newSharedEventWithHandle: y señala 42;
+  el padre lo espera con waitUntilSignaledValue:42.
+  El protocolo se crea en tiempo de ejecución; NSXPCInterface pide firmas extendidas (las que escribe clang), así que
+  se apuntan en protocol_t->extendedMethodTypes (desplazamiento 72): senal:valor: = v32@0:8@"MTLSharedEventHandle"16Q24.
+
+Ruta rgfx (TAHOE_RGFX, gpu-host), 3 de 3:
+  nsxpc: handle MTLSharedEventHandle
+  nsxpc: puerto del listener 0xe803
+  nsxpc-hijo: llegó MTLSharedEventHandle con valor 42
+  nsxpc: holas=1 valor=42 salida del hijo Some(0)
+  nsxpc: CORRECTO (el handle viajó por NSXPC y el otro proceso señaló 42)
+
+Ruta propia de LiMac (TAHOE_METAL sin TAHOE_RGFX, tahoe-gpu servir), 3 de 3:
+  MTLCreateSystemDefaultDevice: TahoeMTLDevice «Tahoe GPU (llvmpipe (LLVM 20.1.2, 256 bits))»
+  nsxpc: handle TahoeMTLSharedEventHandle
+  nsxpc-hijo: llegó TahoeMTLSharedEventHandle con valor 42
+  nsxpc: holas=1 valor=42 salida del hijo Some(0)
+  nsxpc: CORRECTO (el handle viajó por NSXPC y el otro proceso señaló 42)
+
+Notas
+  Con macos-shell.sh -c (sin launchd) la ruta de LiMac necesita "tahoe-gpu servir /dev/shm/tahoe-gpu-<uid>.sock"
+  arrancado a mano; si no, MTLCreateSystemDefaultDevice da nil.
+  Con TAHOE_METAL como ruta relativa (../metal-eventos), metalprobe cae con SIGSEGV (dirección 0x8) dentro de
+  MTLCopyAllDevices; con ruta absoluta funciona. Pendiente: que macos-shell.sh o el driver lo aguanten.
+  Pendiente: correrla en la Mac real.
