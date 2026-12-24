@@ -110,6 +110,7 @@ const RUSAGE_SELF: c_int = 0;
 
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
+const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
 const CLOCK_BOOTTIME: c_int = 7;
 
 const SC_CLK_TCK: c_int = 2;
@@ -3489,6 +3490,24 @@ unsafe extern "C" fn bsd_thread_selfid(_c: *mut Ctx) -> c_long {
     unsafe { syscall(SYS_GETTID) }
 }
 
+/// `thread_selfusage` (482): tiempo de CPU del hilo en unidades de
+/// `mach_absolute_time` (nanosegundos en x86_64, base de tiempo 1/1).
+/// libc lo usa para `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`; Chromium
+/// aborta con SIGTRAP si falta.
+unsafe extern "C" fn bsd_thread_selfusage(_c: *mut Ctx) -> c_long {
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` es un `Timespec` escribible válido.
+    if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return 0;
+    }
+    (ts.tv_sec as i64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.tv_nsec as i64) as c_long
+}
+
 unsafe extern "C" fn bsd_shared_region_check_np(c: *mut Ctx) -> c_long {
     // SAFETY: `c` válido; escribe `CACHE_BASE` mediante `safe_write64`.
     if safe_write64(unsafe { (*c).a[0] }, CACHE_BASE) {
@@ -3808,6 +3827,7 @@ fn init_base_tables() {
         (441, bsd_guarded_open),
         (442, bsd_guarded_close),
         (454, bsd_system_override),
+        (482, bsd_thread_selfusage),
         (483, bsd_csrctl),
         (485, bsd_guarded_write),
         (486, bsd_guarded_pwrite),

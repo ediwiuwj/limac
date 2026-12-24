@@ -232,6 +232,14 @@ fn poner_u64(out: &mut [u8], off: usize, v: u64) {
 }
 
 /// Escribe `vm_region_basic_info_64` (36 bytes, pack 4) o `vm_region_extended_info` (36 bytes).
+/// `max_protection` como en XNU: una región privada puede volver a ser
+/// `VM_PROT_ALL` con `mprotect`; una compartida no sube de lo que ya tiene.
+/// Chromium (`allocator_interception_apple.mm`) exige escritura en la máxima
+/// de la zona de malloc protegida como solo lectura.
+pub const fn proteccion_maxima(prot: u32, shared: bool) -> u32 {
+    if shared { prot } else { 7 }
+}
+
 pub fn codificar_info_region(flavor: i32, prot: u32, shared: bool, offset: u64, out: &mut [u8]) -> Option<u32> {
     let share = u32::from(shared);
     if flavor == VM_REGION_BASIC_INFO_64 {
@@ -240,7 +248,7 @@ pub fn codificar_info_region(flavor: i32, prot: u32, shared: bool, offset: u64, 
         }
         out[..36].fill(0);
         poner_u32(out, 0, prot);
-        poner_u32(out, 4, prot);
+        poner_u32(out, 4, proteccion_maxima(prot, shared));
         poner_u32(out, 8, VM_INHERIT_COPY);
         poner_u32(out, 12, share);
         poner_u64(out, 20, offset);
@@ -268,7 +276,7 @@ pub fn codificar_info_submapa(prot: u32, shared: bool, offset: u64, need: u32, o
     out[..nbytes].fill(0);
     let mode = if shared { SM_SHARED } else { SM_PRIVATE };
     poner_u32(out, 0, prot);
-    poner_u32(out, 4, prot);
+    poner_u32(out, 4, proteccion_maxima(prot, shared));
     poner_u32(out, 8, VM_INHERIT_COPY);
     if need == VM_REGION_SUBMAP_SHORT_INFO_COUNT_64 {
         poner_u64(out, 12, offset);
@@ -506,6 +514,10 @@ mod tests {
         let mut info = [0u8; 76];
         assert_eq!(codificar_info_region(VM_REGION_BASIC_INFO_64, 5, true, 0x1000, &mut info), Some(9));
         assert_eq!(u32::from_le_bytes(info[0..4].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(info[4..8].try_into().unwrap()), 5);
+        assert_eq!(codificar_info_region(VM_REGION_BASIC_INFO_64, 1, false, 0, &mut info), Some(9));
+        assert_eq!(u32::from_le_bytes(info[4..8].try_into().unwrap()), 7);
+        assert_eq!(codificar_info_region(VM_REGION_BASIC_INFO_64, 5, true, 0x1000, &mut info), Some(9));
         assert_eq!(u32::from_le_bytes(info[12..16].try_into().unwrap()), 1);
         assert_eq!(u64::from_le_bytes(info[20..28].try_into().unwrap()), 0x1000);
         assert_eq!(cuenta_region_recurse(11), Err(4));
