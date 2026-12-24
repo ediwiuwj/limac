@@ -134,6 +134,14 @@ if [ "${TAHOE_BRIDGE:-1}" != 0 ]; then
 fi
 [ -n "$OVERLAYS_VAL" ] && OSK_ENV+=(TAHOE_OVERLAYS="$OVERLAYS_VAL")
 [ -n "${TAHOE_CA_HOST_LIBRE:-}" ] && OSK_ENV+=(TAHOE_CA_HOST_LIBRE="$TAHOE_CA_HOST_LIBRE")
+# Superficies (IOSurface) fuera de /dev/shm cuando es pequeño (Cursor: 1 GiB); el video del fondo solo ya pide ~900 MB.
+if [ -z "${TAHOE_SURF_DIR:-}" ] && [ "$(df -k --output=size /dev/shm 2>/dev/null | tail -1 | tr -d ' ')" -lt 4194304 ] 2>/dev/null; then
+	TAHOE_SURF_DIR="/var/tmp/tahoe-surf-$(id -u)"
+fi
+if [ -n "${TAHOE_SURF_DIR:-}" ]; then
+	mkdir -p "$TAHOE_SURF_DIR" && chmod 700 "$TAHOE_SURF_DIR"
+	OSK_ENV+=(TAHOE_SURF_DIR="$TAHOE_SURF_DIR")
+fi
 MACOS_ENV=(PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/bash
 	TERM="${TERM:-xterm-256color}" LANG="${LANG:-es_ES.UTF-8}"
 	TAHOE_ROOT="$ROOT" TAHOE_CACHE_DIR="$CACHE" TAHOE_LOGFILE="$LOG" "${DEBUG_ENV[@]}" "${OSK_ENV[@]}")
@@ -211,7 +219,7 @@ stop_launchd() {
 			"/dev/shm/tahoe.$id."* \
 			"/dev/shm/tahoe-me-$id-"* \
 			"/dev/shm/tahoe-fb-$id" "/dev/shm/tahoe-fbcursor-$id" \
-			"/dev/shm/tahoe-surfaces-$id" "/dev/shm/tahoe-surf-"*-"$id" \
+			"/dev/shm/tahoe-surfaces-$id" "/dev/shm/tahoe-surf-"*-"$id" ${TAHOE_SURF_DIR:+"$TAHOE_SURF_DIR/tahoe-surf-"*-"$id"} \
 			"/dev/shm/tahoe-hid-$id" "/dev/shm/tahoe-input-$id"
 	fi
 	touch /dev/shm/tahoe-guard-stop; wait "$GUARD" 2>/dev/null

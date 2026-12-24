@@ -1775,6 +1775,16 @@ fn fb_path(out: &mut [u8], what: &[u8]) {
     copiar_cstr(out, &[b"/dev/shm/tahoe-", what, b"-", owner]);
 }
 
+/// Ruta del archivo de la superficie `id`. Va en `TAHOE_SURF_DIR` si existe: los cuadros del video del fondo
+/// (4K, 10 bits, unos 28 MB cada uno en un grupo de ~32) no caben en un /dev/shm de 1 GiB como el de Cursor,
+/// y al llenarse fallaban también las entradas de memoria (`Unable to make memory port`) de todo el sistema.
+fn sf_path(out: &mut [u8], id: u32) {
+    let owner = getenv_bytes(c"TAHOE_PORTS_OWNER").unwrap_or(b"x");
+    let dir = getenv_bytes(c"TAHOE_SURF_DIR").filter(|d| !d.is_empty()).unwrap_or(b"/dev/shm");
+    let mut db = [0u8; 24];
+    copiar_cstr(out, &[dir, b"/tahoe-surf-", fmt_u64_dec(u64::from(id), &mut db), b"-", owner]);
+}
+
 fn shm_file(what: &[u8], size: usize, reset: bool) -> *mut u8 {
     let mut p = [0u8; 128];
     fb_path(&mut p, what);
@@ -3776,11 +3786,8 @@ impl IoState {
         if slot.id == e.id && !slot.m.is_null() && slot.size >= size {
             return slot.m;
         }
-        let mut db = [0u8; 24];
-        let mut what = [0u8; 32];
-        let wl = copiar_cstr(&mut what, &[b"surf-", fmt_u64_dec(u64::from(e.id), &mut db)]);
-        let mut p = [0u8; 128];
-        fb_path(&mut p, &what[..wl]);
+        let mut p = [0u8; 256];
+        sf_path(&mut p, e.id);
         // SAFETY: `p` termina en NUL.
         let fd = unsafe { open(p.as_ptr().cast(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600 as c_uint) };
         if fd < 0 {
@@ -5818,13 +5825,10 @@ fn sf_release_slot(t: *mut SfTable, id: u32) {
     }
 }
 
-/// Borra el archivo `/dev/shm/tahoe-surf-<id>-<arranque>` de una superficie que ya no existe.
+/// Borra el archivo `tahoe-surf-<id>-<arranque>` de una superficie que ya no existe.
 fn sf_borrar_archivo(id: u32) {
-    let mut db = [0u8; 24];
-    let mut what = [0u8; 32];
-    let wl = copiar_cstr(&mut what, &[b"surf-", fmt_u64_dec(u64::from(id), &mut db)]);
-    let mut p = [0u8; 128];
-    fb_path(&mut p, &what[..wl]);
+    let mut p = [0u8; 256];
+    sf_path(&mut p, id);
     // SAFETY: `p` termina en NUL; quitar el nombre no afecta a las proyecciones ya hechas.
     unsafe { unlink(p.as_ptr().cast()) };
 }
