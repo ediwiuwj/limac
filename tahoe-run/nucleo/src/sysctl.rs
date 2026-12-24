@@ -104,8 +104,8 @@ pub const TABLA: &[Entrada] = &[
     Entrada { name: b"security.mac.sandbox.sentinel", mib: [201, 0x721e], kind: Kind::Str, ival: 0, sval: b"" },
     Entrada { name: b"kern.hostid", mib: [CTL_KERN, 11], kind: Kind::Int, ival: 0, sval: b"" },
     Entrada { name: b"kern.safeboot", mib: [CTL_KERN, 66], kind: Kind::Int, ival: 0, sval: b"" },
-    Entrada { name: b"hw.target", mib: [201, 0x721a], kind: Kind::Str, ival: 0, sval: b"J152fAP" },
-    Entrada { name: b"hw.product", mib: [201, 0x721f], kind: Kind::Str, ival: 0, sval: b"MacBookPro16,1" },
+    Entrada { name: b"hw.target", mib: [CTL_HW, 26], kind: Kind::Str, ival: 0, sval: b"J152fAP" },
+    Entrada { name: b"hw.product", mib: [CTL_HW, 27], kind: Kind::Str, ival: 0, sval: b"MacBookPro16,1" },
     Entrada { name: b"hw.osenvironment", mib: [201, 0x721b], kind: Kind::Str, ival: 0, sval: b"" },
     Entrada { name: b"hw.use_kernelmanagerd", mib: [201, 0x721c], kind: Kind::Int, ival: 1, sval: b"" },
     Entrada { name: b"hw.willshutdown", mib: [201, 0x721d], kind: Kind::Int, ival: 0, sval: b"" },
@@ -659,6 +659,8 @@ mod tests {
         }
         assert_eq!(vistos, TABLA.len());
         assert!(buscar_por_nombre(b"hw.memsize").is_some());
+        assert_eq!(buscar_por_mib(CTL_HW, 27).map(|e| e.name), Some(&b"hw.product"[..]));
+        assert_eq!(buscar_por_mib(CTL_HW, 26).map(|e| e.name), Some(&b"hw.target"[..]));
         assert!(buscar_por_mib(CTL_HW, 24).is_some());
         assert!(vfsconf_por_tipo(0x1d).is_some());
         assert!(vfsconf_por_tipo(0x99).is_none());
