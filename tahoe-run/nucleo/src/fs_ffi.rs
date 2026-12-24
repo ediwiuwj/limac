@@ -467,20 +467,32 @@ pub extern "C" fn darwin_dev(ma: c_uint, mi: c_uint) -> u32 {
     darwin_dev_calc(ma, mi)
 }
 
-/// Traduce un UID del anfitrión al visto por macOS (`getuid() -> 0`).
+/// Dueño que macOS ve para un archivo cuyo dueño en Linux es `u`.
+///
+/// Todo el árbol de macOS pertenece en Linux a un solo usuario (el que corre `tahoe-run`), así que no hay
+/// dueños reales que mostrar. Antes se mostraba siempre root (0), pero varios servicios de macOS revisan
+/// que el archivo o la carpeta sean del usuario que pide escribir y, si no, se niegan en silencio: `cfprefsd`
+/// atiende a `prueba` (uid 501) y nunca guardaba sus preferencias (modo oscuro, fondo) porque veía
+/// `~/Library/Preferences` como de root. Ahora un archivo del usuario de Linux aparece como del uid
+/// efectivo de quien pregunta: root sigue viendo root y un proceso de `prueba` ve sus propios archivos.
+fn dueno_visto(u: u32, anfitrion: u32, efectivo: u32) -> u32 {
+    if u == anfitrion { efectivo } else { u }
+}
+
+/// Traduce un UID del anfitrión al visto por macOS (ver `dueno_visto`).
 // SAFETY: símbolo único que coincide con `uint32_t guest_uid(uint32_t)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn guest_uid(u: u32) -> u32 {
     // SAFETY: `getuid` no dereferencia punteros.
-    if u == unsafe { getuid() } { 0 } else { u }
+    dueno_visto(u, unsafe { getuid() }, super::cred_ffi::identidad_efectiva().0)
 }
 
-/// Traduce un GID del anfitrión al visto por macOS (`getgid() -> 0`).
+/// Traduce un GID del anfitrión al visto por macOS (el grupo efectivo de quien pregunta).
 // SAFETY: símbolo único que coincide con `uint32_t guest_gid(uint32_t)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn guest_gid(g: u32) -> u32 {
     // SAFETY: `getgid` no dereferencia punteros.
-    if g == unsafe { getgid() } { 0 } else { g }
+    dueno_visto(g, unsafe { getgid() }, super::cred_ffi::identidad_efectiva().1)
 }
 
 /// Indica (`1`/`0`) si `p` pasa directo al `/dev` del anfitrión.
@@ -5441,5 +5453,20 @@ pub extern "C" fn emu_fs_init() {
         reg_bsd(463, bsd_openat);
         reg_bsd(464, bsd_openat);
         reg_bsd(427, bsd_fsgetpath);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_dueno {
+    use super::dueno_visto;
+
+    #[test]
+    fn archivos_del_anfitrion_son_de_quien_pregunta() {
+        // El usuario de Linux (1000) es dueño de todo el árbol: root ve root y prueba (501) se ve a sí mismo.
+        assert_eq!(dueno_visto(1000, 1000, 0), 0);
+        assert_eq!(dueno_visto(1000, 1000, 501), 501);
+        // Archivos de otros usuarios de Linux (p. ej. /dev del anfitrión) conservan su dueño.
+        assert_eq!(dueno_visto(0, 1000, 501), 0);
+        assert_eq!(dueno_visto(65534, 1000, 501), 65534);
     }
 }

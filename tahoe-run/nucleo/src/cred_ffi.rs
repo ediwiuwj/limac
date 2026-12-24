@@ -168,6 +168,15 @@ pub extern "C" fn cred_euid() -> u32 {
     CRED.bloquear().euid
 }
 
+/// Identidad efectiva con la que actúa el hilo actual: la de `settid` si el hilo asumió una, si no la
+/// del proceso. Es la que `geteuid`/`getegid` devuelven a macOS.
+pub fn identidad_efectiva() -> (u32, u32) {
+    cred_hilo().unwrap_or_else(|| {
+        let c = CRED.bloquear();
+        (c.euid, c.egid)
+    })
+}
+
 // SAFETY: símbolo único que coincide con `uint32_t cred_egid(void)` en `tahoe.h`.
 #[unsafe(no_mangle)]
 pub extern "C" fn cred_egid() -> u32 {
