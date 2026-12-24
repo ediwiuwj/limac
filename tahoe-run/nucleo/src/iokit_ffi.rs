@@ -4965,6 +4965,10 @@ fn uc_iosurface(st: &mut IoState, c: &mut UcCall<'_>) -> i32 {
                     kobj_free(prev.port);
                     (*t).ports_freed.fetch_add(1, Ordering::Relaxed);
                 }
+                if prev.used != 0 && prev.id != id {
+                    // La ranura se reutiliza: los datos de la superficie anterior ya no se pueden buscar.
+                    sf_borrar_archivo(prev.id);
+                }
                 let vida = sf_crear();
                 let ent = SfEnt {
                     id,
@@ -5794,14 +5798,35 @@ fn sf_release_slot(t: *mut SfTable, id: u32) {
         }
         let refs_a = AtomicU32::from_ptr(ptr::addr_of_mut!((*slot_p).refs));
         let mut cur = refs_a.load(Ordering::Acquire);
-        loop {
-            let (nuevo, _) = sf_liberar_ref(cur);
+        let destruir = loop {
+            let (nuevo, destruir) = sf_liberar_ref(cur);
             match refs_a.compare_exchange_weak(cur, nuevo, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
+                Ok(_) => break destruir && cur >= 1,
                 Err(v) => cur = v,
+            }
+        };
+        // Sin referencias la superficie ya no existe, como en macOS: se retira de la tabla y se borra su archivo
+        // de /dev/shm. Antes el archivo se quedaba para siempre y, tras cambiar unas veces el fondo de pantalla,
+        // /dev/shm (1 GiB en Cursor) se llenaba: los demonios abortaban con «Unable to make memory port» y el
+        // video del fondo no tenía dónde guardar sus cuadros. Quien ya la tenía proyectada conserva su copia.
+        if destruir {
+            let used_a = AtomicU32::from_ptr(ptr::addr_of_mut!((*slot_p).used));
+            if (*slot_p).id == id && used_a.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                sf_borrar_archivo(id);
             }
         }
     }
+}
+
+/// Borra el archivo `/dev/shm/tahoe-surf-<id>-<arranque>` de una superficie que ya no existe.
+fn sf_borrar_archivo(id: u32) {
+    let mut db = [0u8; 24];
+    let mut what = [0u8; 32];
+    let wl = copiar_cstr(&mut what, &[b"surf-", fmt_u64_dec(u64::from(id), &mut db)]);
+    let mut p = [0u8; 128];
+    fb_path(&mut p, &what[..wl]);
+    // SAFETY: `p` termina en NUL; quitar el nombre no afecta a las proyecciones ya hechas.
+    unsafe { unlink(p.as_ptr().cast()) };
 }
 
 /// Callback `no-more-senders` desde `port_ffi` (sin `shm->lk`): el puerto `KO_IOSURFACE` ya fue
