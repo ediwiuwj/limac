@@ -616,7 +616,8 @@ pub fn es_subcache_nombre(base: &[u8], entry: &[u8]) -> bool {
 /// Índices de argumentos de ruta vigilados por `/dev/shm/tahoe-watch-path`: `(arg1, opt_arg2)`.
 pub fn watch_path_args(num: u32, a: &[u64; 6]) -> Option<(usize, Option<usize>)> {
     match num {
-        5 | 398 => {
+        // open, open_nocancel y open_dprotected_np (cfprefsd escribe con este último).
+        5 | 398 | 216 => {
             if (a[1] & 0x603) == 0 {
                 None
             } else {
