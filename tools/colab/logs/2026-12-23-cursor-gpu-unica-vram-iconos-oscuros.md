@@ -50,3 +50,13 @@ cdhash como estructura) antes de `SecCodeMapMemory`. Sin el servicio devolvía e
 
 La barra lateral de Ajustes sigue sin el símbolo: Core Image no era la causa. Siri y Spotlight (imágenes) sí salen.
 Quedan sin gancho los selectores 9 y 0xd de AMFI y `fcntl` 84 (612 veces).
+
+## 24 dic, 03:05Z: workloops con dueño, iconos del Dock y barra lateral de Ajustes (Cursor, CPU)
+
+- Barra lateral de Ajustes: con la caché de IconServices del invitado apartada (`com.apple.iconservices.store.viejo-0227`, reversible) los símbolos (Wi‑Fi, Bluetooth, Red, General…) ya se dibujan. La caché vieja tenía los iconos sin símbolo.
+- Comparación con la Mac de la nube: al abrir Ajustes, `iconservicesagent` dibuja los iconos y Ajustes lee los `.isdata` de `/Library/Caches/com.apple.iconservices.store`.
+- En LiMac `iconservicesagent` (y sharingd, replicatord, donotdisturbd) abortaba con «BUG IN LIBDISPATCH: Invalid wlh state». Con `/dev/shm/tahoe-wl-trace` = `iconservicesagent` se vio ~97 000 veces «fin: relanza pendiente» con la cola bloqueada por otro dueño: la petición `DISPATCH_WORKLOOP_ASYNC_QOS_UPDATE` no trae `NOTE_WL_DISCOVER_OWNER` y LiMac lanzaba servidores igual.
+- Arreglo 36e9b71 (`proc_ffi.rs`, `dueno_del_estado`): toda petición de hilo de workloop deduce el dueño del `dq_state` actual y espera si la cola tiene cerrojo, como XNU. `cargo test --lib`: 220 pasan.
+- Arranque con el arreglo (02:55Z): 0 abortos de libdispatch en todo el arranque; «relanza pendiente» bajó a 207; el registro pasó de 676 000 a 139 000 líneas. En la captura salen los 8 iconos del Dock que estaban vacíos (Contactos, Recordatorios, Notas, TV, Música, App Store…) y las muestras de «Estilo de los iconos y widgets».
+- Dock: `persistent-others` de `com.apple.dock.plist` de prueba reescrito con `file-data` (`file:///Users/prueba/Downloads/`); la pila de Descargas vuelve a salir junto a la papelera.
+- Pendiente: modo oscuro que se conserve tras reiniciar (`.GlobalPreferences` de prueba solo tiene 3 claves), transparencias, fondo aéreo, red del invitado y Brave.
