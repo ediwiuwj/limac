@@ -61,7 +61,41 @@ def detectar_ipv4_linux():
                             break
         except Exception:
             pass
+    if not ip_str:
+        ip_str, mask_str = ipv4_por_ioctl()
     return ip_str, mask_str, gw_str
+
+
+def ipv4_por_ioctl():
+    """Sin la orden `ip` (Cursor no la trae): dirección y máscara de la interfaz de la ruta por defecto."""
+    import fcntl
+    import socket
+    import struct
+
+    iface = ""
+    try:
+        with open("/proc/net/route", encoding="utf-8", errors="replace") as f:
+            for line in f.read().splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 8 and cols[1] == "00000000" and (int(cols[3], 16) & 1):
+                    iface = cols[0]
+                    break
+    except OSError:
+        return "", ""
+    if not iface:
+        return "", ""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        req = struct.pack("256s", iface.encode()[:15])
+        ip_str = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, req)[20:24])  # SIOCGIFADDR
+        mask_str = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x891B, req)[20:24])  # SIOCGIFNETMASK
+    except OSError:
+        return "", ""
+    finally:
+        s.close()
+    if ip_str.startswith("127."):
+        return "", ""
+    return ip_str, mask_str
 
 
 def detectar_dns_linux():
