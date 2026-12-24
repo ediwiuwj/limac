@@ -4418,9 +4418,34 @@ fn req_still_valid(req: &[u8; 72]) -> bool {
     (cur & ext2) == (ext3 & ext2)
 }
 
+/// `NOTE_WL_DISCOVER_OWNER`: el núcleo lee el dueño del cerrojo de la cola desde `ext[VALUE]`.
+const NOTE_WL_DISCOVER_OWNER: u32 = 0x80;
+/// `NOTE_WL_THREAD_REQUEST` (ver `kqueue.rs`).
+const NOTE_WL_THREAD_REQ: u32 = 0x1;
+
+/// Dueño del cerrojo de drenado de una cola de workloop según su `dq_state` actual (0 si no hay).
+///
+/// En XNU un workloop con dueño (el hilo que tiene el cerrojo de drenado, sea un servidor ya
+/// atado o un hilo `dispatch_sync` al que se le traspasó la cola con `NOTE_WL_SYNC_WAKE |
+/// NOTE_WL_DISCOVER_OWNER`) no recibe un hilo servidor nuevo: la petición espera a que el dueño
+/// suelte la cola. libdispatch solo pone `NOTE_WL_DISCOVER_OWNER` en la petición en el caso de
+/// `dispatch_sync` sin contención; en `DISPATCH_WORKLOOP_ASYNC_QOS_UPDATE` (cola encolada y con
+/// cerrojo) no lo pone porque el núcleo ya conoce al dueño. Como aquí no se guarda ese dueño,
+/// se deduce del propio `dq_state` en cualquier petición de hilo. Si se lanzara un servidor con la
+/// cola bloqueada por otro hilo, libdispatch aborta con «BUG IN LIBDISPATCH: Invalid wlh state»
+/// cuando el dueño la vacía y quita `DISPATCH_QUEUE_ENQUEUED` (visto en `iconservicesagent`).
+fn dueno_del_estado(fflags: u32, dq_state: u64) -> u32 {
+    if fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_THREAD_REQ) == 0 {
+        return 0;
+    }
+    // Bits bajos: dueño del cerrojo (`DLOCK_OWNER_MASK`); el bit 0 es `ENQUEUED` y el 1
+    // `UNCONTENDED_SYNC`.
+    (dq_state as u32) & !3u32
+}
+
 fn req_owner(req: &[u8; 72]) -> u32 {
     let ff = u32::from_le_bytes([req[24], req[25], req[26], req[27]]);
-    if ff & 0x80 == 0 {
+    if ff & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_THREAD_REQ) == 0 {
         return 0;
     }
     let ext1 = u64::from_le_bytes([
@@ -4432,7 +4457,7 @@ fn req_owner(req: &[u8; 72]) -> u32 {
     let Ok(cur) = leer_u64(ext1) else {
         return 0;
     };
-    (cur as u32) & !3u32
+    dueno_del_estado(ff, cur)
 }
 
 fn wl_trace(que: *const c_char, kqid: u64, req: Option<&[u8; 72]>) {
@@ -6120,6 +6145,19 @@ pub extern "C" fn emu_proc_init() {
 #[cfg(test)]
 mod pruebas_iopol {
     use super::*;
+
+    #[test]
+    fn peticion_de_hilo_espera_si_la_cola_tiene_dueno() {
+        // Estado visto en iconservicesagent: IN_BARRIER | WIDTH_FULL | BASE_WLH | qos 4,
+        // dueño 0x95e600 y ENQUEUED; la petición (QOS_UPDATE) trae fflags 0x111 sin DISCOVER_OWNER.
+        assert_eq!(dueno_del_estado(0x111, 0x0060_0024_0095_e601), 0x0095_e600);
+        // Cola encolada sin cerrojo: hay que lanzar servidor.
+        assert_eq!(dueno_del_estado(0x111, 0x0000_0024_0000_0001), 0);
+        // dispatch_sync sin contención con DISCOVER_OWNER (bit UNCONTENDED_SYNC fuera).
+        assert_eq!(dueno_del_estado(0x81, 0x0000_0020_0012_3403), 0x0012_3400);
+        // Otras notas de workloop no miran el dueño.
+        assert_eq!(dueno_del_estado(0x8, 0x0060_0024_0095_e601), 0);
+    }
 
     #[test]
     fn iopolicy_por_hilo_se_guarda_y_no_se_mezcla_entre_hilos() {
