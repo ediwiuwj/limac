@@ -60,3 +60,17 @@ Quedan sin gancho los selectores 9 y 0xd de AMFI y `fcntl` 84 (612 veces).
 - Arranque con el arreglo (02:55Z): 0 abortos de libdispatch en todo el arranque; «relanza pendiente» bajó a 207; el registro pasó de 676 000 a 139 000 líneas. En la captura salen los 8 iconos del Dock que estaban vacíos (Contactos, Recordatorios, Notas, TV, Música, App Store…) y las muestras de «Estilo de los iconos y widgets».
 - Dock: `persistent-others` de `com.apple.dock.plist` de prueba reescrito con `file-data` (`file:///Users/prueba/Downloads/`); la pila de Descargas vuelve a salir junto a la papelera.
 - Pendiente: modo oscuro que se conserve tras reiniciar (`.GlobalPreferences` de prueba solo tiene 3 claves), transparencias, fondo aéreo, red del invitado y Brave.
+
+## 24 dic, 04:30Z: las preferencias de prueba ya se guardan (Cursor, CPU)
+
+- Causa: todo el árbol de macOS es del usuario de Linux y el emulador lo mostraba siempre como de root. `cfprefsd`
+  atiende a `prueba` (uid 501) y no escribía en `~/Library/Preferences`, así que el modo oscuro y el fondo se perdían
+  al reiniciar. Con el clic en Oscuro, `cfprefsd` ni siquiera intentaba abrir el archivo.
+- 11c07ff: `tahoe-watch-path` vigila también `open_dprotected_np` (216).
+- bb7e1bd: un archivo del usuario de Linux aparece como del uid efectivo de quien pregunta (hilo con `settid` o
+  proceso). Root sigue viendo root. `cargo test --lib`: 221 pasan.
+- Prueba en la shell de macOS (`tools/diag/msh.sh`), como `prueba` con `su`: `defaults write com.limac.prueba`
+  crea el plist (dueño prueba:staff) y `defaults write -g AppleInterfaceStyle Dark` queda en `.GlobalPreferences.plist`.
+- Pendiente: confirmar en un arranque completo que el escritorio sale oscuro solo y que el clic en Claro de Ajustes
+  también se guarda (quedó corriendo /tmp/s12.sh en Cursor, salida en /tmp/s12.out y captura /tmp/esc/o5.png).
+- Pausa pedida por Eduardo para guardar lo que queda de Desktop Commander este mes.
