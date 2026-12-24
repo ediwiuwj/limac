@@ -5908,8 +5908,11 @@ pub(crate) fn io_user_client_trap(port: u32, idx: u32, p: &[u64; 6]) -> c_long {
             }
             0
         }
-        // 2, 4: bloqueos/desbloqueos; 9: kIOSurfaceTrapRemoveBulkAttachments (sin adjuntos persistentes).
-        2 | 4 | 9 => 0,
+        // 2, 4: bloqueos/desbloqueos; 7, 8 y 9: leer, poner y quitar los adjuntos en bloque
+        // (`IOSurfaceGetBulkAttachments`, `IOSurfaceSetBulkAttachments2`, `IOSurfaceRemoveBulkAttachments`).
+        // No se guardan: `VTDecoderXPCService` pone así el espacio de color de cada cuadro decodificado y, si la
+        // trampa falla, descarta el cuadro (el fondo de video «Tahoe Day» se quedaba en blanco).
+        2 | 4 | 7 | 8 | 9 => 0,
         // Trampa 5: llamada final de `_IOSurfaceClientRelease` (`IOConnectTrap1(connect, 5, id)`).
         // Si quien suelta es el creador, limpia `owner` para que `sf_reclaim_dead_pid` no descuente
         // dos veces la referencia inicial si el proceso muere después.
