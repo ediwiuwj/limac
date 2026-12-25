@@ -142,6 +142,13 @@ if [ -n "${TAHOE_SURF_DIR:-}" ]; then
 	mkdir -p "$TAHOE_SURF_DIR" && chmod 700 "$TAHOE_SURF_DIR"
 	OSK_ENV+=(TAHOE_SURF_DIR="$TAHOE_SURF_DIR")
 fi
+# Carpetas T/ y C/ de cada usuario en /var/folders: en macOS las crea el servicio dirhelper (como root, a pedido de
+# _dirhelper en libsystem), pero aquí no se relanza cuando alguien lo llama tras salir por inactividad, y sin T/
+# confstr(_CS_DARWIN_USER_TEMP_DIR) falla: gamepolicyd aborta y AuthenticationServicesAgent no puede iniciar su
+# sandbox. El dueño que ve macOS sale del nombre de la carpeta (nucleo/src/propietarios.rs).
+for d in "$ROOT"/private/var/folders/??/??????????????????????????????; do
+	[ -d "$d" ] && mkdir -p -m 700 "$d/T" "$d/C" 2>/dev/null
+done
 MACOS_ENV=(PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/bash
 	TERM="${TERM:-xterm-256color}" LANG="${LANG:-es_ES.UTF-8}"
 	TAHOE_ROOT="$ROOT" TAHOE_CACHE_DIR="$CACHE" TAHOE_LOGFILE="$LOG" "${DEBUG_ENV[@]}" "${OSK_ENV[@]}")

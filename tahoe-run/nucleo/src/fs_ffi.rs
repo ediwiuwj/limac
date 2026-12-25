@@ -3043,6 +3043,9 @@ unsafe extern "C" fn bsd_fstatat64(c: *mut Ctx) -> c_long {
             s.st_dev = LINUX_VOL_MARK;
         }
     }
+    if let Some(hp) = resolved_hp {
+        dueno_de_servicio(&mut s, hp);
+    }
     let fl = if eff_dfd == AT_FDCWD || p.first() == Some(&b'/') {
         // SAFETY: `path_ptr` termina en NUL.
         unsafe { tahoe_flags_path(path_ptr) }
