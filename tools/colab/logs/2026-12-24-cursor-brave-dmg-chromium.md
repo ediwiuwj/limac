@@ -26,3 +26,20 @@ Comprobaciones en Cursor (Linux x86_64, sin GPU), no en Colab.
 ## Pendiente
 - Causa de las caídas de los ayudantes de Chromium.
 - Transparencias (Liquid Glass) en CPU; video del fondo (YUV 10 bits).
+
+## Noche (comprobado en Cursor, modo CPU)
+
+- `3f661be`: `hw.target` y `hw.product` con sus números de XNU (`CTL_HW` 26 y 27). Los ayudantes de Brave pedían
+  `hw.product` por número y recibían ENOENT justo antes de abortar. Tras el arreglo, los procesos de gráficos y red
+  siguen vivos en el primer arranque de Brave.
+- El hilo principal de Brave se quedaba esperando una respuesta XPC de `AuthenticationServicesAgent`, que salía con 1
+  porque su sandbox no podía iniciarse (`substring ... 54` en `contacts.sb`): faltaba la carpeta `T/` del usuario.
+- `a324f3e`: las carpetas `/var/folders/XX/YYYY…` (y su contenido) son, para macOS, del UID cifrado en su nombre
+  (`nucleo/src/propietarios.rs`, prueba nueva; 222 pruebas). `53c4a65`: `fstatat` también aplica ese dueño, y
+  `tools/macos-shell.sh` crea `T/` y `C/` de cada usuario al arrancar, porque `dirhelper` no se relanza a pedido tras
+  salir por inactividad.
+- Comprobado: `getconf DARWIN_USER_TEMP_DIR` como `prueba` devuelve ahora `/var/folders/nk/…/T/` (antes, error de E/S).
+- Pendiente: Brave abre y se cierra (el navegador mata a su proceso de red y luego muere con SIGTRAP); al relanzarlo,
+  launchd cerró la sesión gráfica (pantalla gris). `gamepolicyd` sigue abortando (su usuario aún no tiene carpeta).
+  Transparencias: en modo CPU no hay Metal, y el desenfoque de Liquid Glass lo hace la GPU; la vía es Metal sobre
+  lavapipe (Vulkan por CPU).
